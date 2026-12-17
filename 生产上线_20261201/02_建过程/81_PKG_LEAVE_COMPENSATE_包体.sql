@@ -154,6 +154,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
 
     -- M4 还原 / M6 切割：当日有效排班与 SHIFT_BEFORE 的关系
     ELSIF v_d.TASK_TYPE IN ('RESTORE_SHIFT', 'SHIFT_CUT') THEN
+      -- 2026-12-17 修复: 隐藏段模式(HIDE:%)不删除 shiftassignmnt 原班次,
+      -- 不能用"原班次消失"判据核对, 保守返回 NOT_VERIFIABLE 避免误把 SUCCESS 改 FAILED
+      IF v_d.TASK_TYPE = 'SHIFT_CUT' AND TRIM(NVL(v_d.SHIFT_AFTER, '')) LIKE 'HIDE:%' THEN
+        p_actual_state := 'NOT_VERIFIABLE';
+        RETURN;
+      END IF;
       IF v_d.SHIFT_BEFORE IS NULL THEN
         p_actual_state := 'NOT_VERIFIABLE';
         RETURN;
@@ -250,8 +256,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
         IF v_state = 'CONFLICT' THEN
           UPDATE LEAVE_DAILY_DETAIL
              SET EXCEPTION_FLAG = 'Y',
-                 EXCEPTION_REASON = NVL(EXCEPTION_REASON || ';', '') ||
-                                    '补偿核对:Kronos 实际数据与本地状态冲突,转人工(需求8)',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                                    '补偿核对:Kronos 实际数据与本地状态冲突,转人工(需求8)', 1, 4000),
                  STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
                  UPDATED_TIME = SYSDATE
            WHERE DETAIL_ID = r.DETAIL_ID;
@@ -262,8 +268,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
         ELSIF v_done AND r.STATUS <> PKG_LEAVE_CONST.C_STATUS_SUCCESS THEN
           UPDATE LEAVE_DAILY_DETAIL
              SET STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
-                 EXCEPTION_REASON = NVL(EXCEPTION_REASON || ';', '') ||
-                                    '补偿修正:Kronos 实际已符合预期,本地状态修正为成功,避免重复写入(需求8)',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                                    '补偿修正:Kronos 实际已符合预期,本地状态修正为成功,避免重复写入(需求8)', 1, 4000),
                  UPDATED_TIME = SYSDATE
            WHERE DETAIL_ID = r.DETAIL_ID;
           pr_log(r.DETAIL_ID, C_STEP_M7, PKG_LEAVE_CONST.C_STATUS_SUCCESS,
@@ -285,8 +291,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
           ELSE
             UPDATE LEAVE_DAILY_DETAIL
                SET EXCEPTION_FLAG = 'Y',
-                   EXCEPTION_REASON = NVL(EXCEPTION_REASON || ';', '') ||
-                                      '补偿核对:本地成功但 Kronos 实际无记录,转人工(需求8)',
+                   EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                                      '补偿核对:本地成功但 Kronos 实际无记录,转人工(需求8)', 1, 4000),
                    STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
                    UPDATED_TIME = SYSDATE
              WHERE DETAIL_ID = r.DETAIL_ID;
@@ -303,7 +309,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
     COMMIT;
     DBMS_OUTPUT.PUT_LINE('sp_compensate 批次 ' || p_batch_id ||
                          ' 修正成功 ' || v_fixed || ' / 置待重试 ' || v_retry ||
@@ -325,7 +331,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
     v_retry NUMBER;
     v_exc   NUMBER;
   BEGIN
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
 
     SELECT COUNT(DISTINCT DOC_NO || '#' || TO_CHAR(DOC_VERSION))
       INTO v_doc
@@ -397,7 +403,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
          AND NVL(d.RETRY_COUNT, 0) + 1 >= PKG_LEAVE_CONST.C_RETRY_LIMIT
          AND (d.BATCH_ID IS NULL OR d.BATCH_ID <> p_new_batch_id)
          AND d.TASK_TYPE IN ('WRITE_PAYCODE', 'CANCEL_PAYCODE',
-                             'RESTORE_SHIFT', 'SHIFT_CUT')
+                             'RESTORE_SHIFT', 'SHIFT_CUT', 'DELETE_CUT_SHIFT')
     ) LOOP
       UPDATE LEAVE_DAILY_DETAIL
          SET STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
@@ -428,7 +434,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
          AND NVL(d.RETRY_COUNT, 0) + 1 < PKG_LEAVE_CONST.C_RETRY_LIMIT
          AND (d.BATCH_ID IS NULL OR d.BATCH_ID <> p_new_batch_id)
          AND d.TASK_TYPE IN ('WRITE_PAYCODE', 'CANCEL_PAYCODE',
-                             'RESTORE_SHIFT', 'SHIFT_CUT')
+                             'RESTORE_SHIFT', 'SHIFT_CUT', 'DELETE_CUT_SHIFT')
        ORDER BY d.DETAIL_ID
     ) LOOP
       v_new_retry := NVL(r.RETRY_COUNT, 0) + 1;

@@ -153,11 +153,19 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
       EXCEPTION
         WHEN e_dup THEN
           ROLLBACK;
+          -- 2026-12-17 修复: 撞唯一索引时先复查是否触发 UX_LEAVE_BATCH_ONE_RUN(已有 RUNNING 批),
+          -- 若已有 RUNNING 批直接返回 NULL, 严禁循环递增序号再建第二个 RUNNING 批
+          SELECT COUNT(*) INTO v_running
+            FROM LEAVE_BATCH
+           WHERE BATCH_STATUS = 'RUNNING';
+          IF v_running > 0 THEN
+            COMMIT;
+            RETURN NULL;
+          END IF;
           IF v_try >= 5 THEN
             RAISE_APPLICATION_ERROR(-20001,
               'f_new_batch 连续 5 次建批撞号,批次 ' || v_batch || ',请检查并发实例');
           END IF;
-          -- 撞号:循环重算序号
       END;
     END LOOP;
 
@@ -225,8 +233,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
     IF v_step = 'S02' THEN
       v_new := f_new_batch('R', 'KNI');
       IF v_new IS NULL THEN
-        COMMIT;
-        RETURN 'SKIP:running-exists';
+        -- 2026-12-17 修复: 已有 RUNNING 批时必须抛错阻断 IF1, 防止 KNI 继续执行 S03
+        -- 将新拉取的 BPM_LEAVE_STG 串批写入旧 RUNNING 批。(此时 v_batch 为 NULL,
+        -- pr_log_fail 不会改动已有 RUNNING 批的状态)
+        ROLLBACK;
+        RAISE_APPLICATION_ERROR(-20002,
+          'SKIP:running-exists - 已存在 RUNNING 批次, 已阻断本轮 S02/S03 防止串批');
       END IF;
       -- 56 号 RETRY 闭环：把历史 DONE/FAILED 批的悬空 RETRY 明细重挂到本批，
       -- 交由本轮 S06~S19 各 Step 重新领取执行。零 Process 改动、可随 38.3 回滚。

@@ -1071,91 +1071,99 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     v_scan    NUMBER := 0;
     v_insert  NUMBER := 0;
     v_skip    NUMBER := 0;
+    v_err     NUMBER := 0;
     v_dup     NUMBER;
     v_version NUMBER;
     v_start   DATE;
     v_end     DATE;
     v_app     DATE;
     v_op      VARCHAR2(10);
-    -- APPROVE_TIME 为 'yyyy/mm/dd hh24:mi:ss' 定宽字符串,字典序即时序;
-    -- 禁止在 ORDER BY 中调用 fn_to_dt(PLS-00231)
+    -- 2026-12-17 修复:
+    --   1. 增加确定性排序(同秒内 ADD -> MODIFY -> CANCEL), 避免版本号倒挂;
+    --   2. 判重兼容 APPROVE_TIME IS NULL;
+    --   3. 行级异常隔离: 单行脏数据不阻塞整批入库, 仅删除已成功/已跳过的 STG 行。
     CURSOR c_stg IS
-      SELECT s.FBPMDOCSN, s.MAPBPMDOCSN, s.APPLYER_NUMBER, s.LEAVE_TYPE_BPM,
+      SELECT s.ROWID AS stg_rowid,
+             s.FBPMDOCSN, s.MAPBPMDOCSN, s.APPLYER_NUMBER, s.LEAVE_TYPE_BPM,
              s.START_TIME, s.END_TIME, s.DURATION, s.PUSHNODE, s.ISVALID,
              s.LEAVESTARTTIMESLOT, s.LEAVEENDTIMESLOT, s.APPROVE_TIME
         FROM BPM_LEAVE_STG s
-       ORDER BY s.APPROVE_TIME, s.FBPMDOCSN;
+       ORDER BY s.APPROVE_TIME NULLS LAST,
+                s.FBPMDOCSN,
+                CASE WHEN s.ISVALID = 'N' THEN 3
+                     WHEN s.PUSHNODE IN ('2', '3') THEN 2
+                     ELSE 1 END;
   BEGIN
     FOR r IN c_stg LOOP
       v_scan := v_scan + 1;
+      SAVEPOINT sp_stg_row;
+      BEGIN
+        IF r.ISVALID = 'N' THEN
+          v_op := PKG_LEAVE_CONST.C_OP_CANCEL;
+        ELSIF r.PUSHNODE IN ('2', '3') THEN
+          v_op := PKG_LEAVE_CONST.C_OP_MODIFY;
+        ELSE
+          v_op := PKG_LEAVE_CONST.C_OP_ADD;
+        END IF;
 
-      -- 需求3.1:单据识别(BPM 侧字段为字符串)
-      -- 2026-11-19 实证:取消/修改单复用原单号(FBPMDOCSN=MAPBPMDOCSN),
-      --   靠 ISVALID='N' / PUSHNODE IN (2,3) 区分,故操作类型必须先算出来。
-      IF r.ISVALID = 'N' THEN
-        v_op := PKG_LEAVE_CONST.C_OP_CANCEL;
-      ELSIF r.PUSHNODE IN ('2', '3') THEN
-        v_op := PKG_LEAVE_CONST.C_OP_MODIFY;
-      ELSE
-        v_op := PKG_LEAVE_CONST.C_OP_ADD;
-      END IF;
+        v_start := fn_to_dt(r.START_TIME);
+        v_end   := fn_to_dt(r.END_TIME);
+        v_app   := fn_to_dt(r.APPROVE_TIME);
 
-      -- 函数仅在 PL/SQL 赋值中调用(PLS-00231);SQL 中只放变量/列/字面量
-      v_start := fn_to_dt(r.START_TIME);
-      v_end   := fn_to_dt(r.END_TIME);
-      v_app   := fn_to_dt(r.APPROVE_TIME);
+        -- 兼容 APPROVE_TIME 为 NULL 的三键幂等判重
+        SELECT COUNT(*) INTO v_dup
+          FROM LEAVE_RAW_RECORD
+         WHERE DOC_NO         = r.FBPMDOCSN
+           AND OPERATION_TYPE = v_op
+           AND (APPROVE_TIME = v_app OR (APPROVE_TIME IS NULL AND v_app IS NULL));
+        IF v_dup > 0 THEN
+          v_skip := v_skip + 1;
+          DELETE FROM BPM_LEAVE_STG WHERE ROWID = r.stg_rowid;
+          CONTINUE;
+        END IF;
 
-      -- 2026-11-19 幂等口径修正(原:仅按 DOC_NO 判重 → 取消单复用原单号被误跳过):
-      --   按 (DOC_NO, OPERATION_TYPE, APPROVE_TIME) 三键判重。
-      --   同一单号的 ADD(v1) 与 CANCEL/MODIFY(v2+) 属不同操作/不同审批时间,均放行;
-      --   同一单据同一操作同一审批时间重复推送仍判重跳过(挡 STG 重复装载)。
-      SELECT COUNT(*) INTO v_dup
-        FROM LEAVE_RAW_RECORD
-       WHERE DOC_NO        = r.FBPMDOCSN
-         AND OPERATION_TYPE = v_op
-         AND APPROVE_TIME   = v_app;
-      IF v_dup > 0 THEN
-        v_skip := v_skip + 1;
-        CONTINUE;
-      END IF;
+        SELECT NVL(MAX(DOC_VERSION), 0) + 1 INTO v_version
+          FROM LEAVE_RAW_RECORD
+         WHERE DOC_NO = r.FBPMDOCSN;
 
-      -- 2026-11-19 版本递增(原:恒 1 → pr_gen_cancel_tasks 的 DOC_VERSION<1 恒空):
-      --   同单号取现有 MAX(DOC_VERSION)+1,使取消/修改单成为 v2+,
-      --   取消派生即可命中上一版(v1) SUCCESS 的 WRITE_PAYCODE 明细。
-      SELECT NVL(MAX(DOC_VERSION), 0) + 1 INTO v_version
-        FROM LEAVE_RAW_RECORD
-       WHERE DOC_NO = r.FBPMDOCSN;
+        INSERT INTO LEAVE_RAW_RECORD
+            (RAW_ID, SOURCE_TYPE, DOC_NO, DOC_VERSION, OPERATION_TYPE,
+             EMPLOYEE_NO, LEAVE_TYPE_BPM, APPLY_START, APPLY_END, APPLY_DURATION,
+             DURATION_UNIT, LEAVE_START_SLOT, LEAVE_END_SLOT,
+             APPROVE_TIME, MAP_DOC_NO, IMPORT_BATCH)
+        VALUES
+            (SEQ_LEAVE_RAW_RECORD.NEXTVAL,
+             PKG_LEAVE_CONST.C_SRC_BPM_PUSH,
+             r.FBPMDOCSN,
+             v_version,
+             v_op,
+             r.APPLYER_NUMBER,
+             r.LEAVE_TYPE_BPM,
+             v_start,
+             v_end,
+             r.DURATION,
+             'HOUR',
+             r.LEAVESTARTTIMESLOT,
+             r.LEAVEENDTIMESLOT,
+             v_app,
+             r.MAPBPMDOCSN,
+             p_batch_id);
 
-      INSERT INTO LEAVE_RAW_RECORD
-          (RAW_ID, SOURCE_TYPE, DOC_NO, DOC_VERSION, OPERATION_TYPE,
-           EMPLOYEE_NO, LEAVE_TYPE_BPM, APPLY_START, APPLY_END, APPLY_DURATION,
-           DURATION_UNIT, LEAVE_START_SLOT, LEAVE_END_SLOT,
-           APPROVE_TIME, MAP_DOC_NO, IMPORT_BATCH)
-      VALUES
-          (SEQ_LEAVE_RAW_RECORD.NEXTVAL,
-           PKG_LEAVE_CONST.C_SRC_BPM_PUSH,
-           r.FBPMDOCSN,
-           v_version,                           -- 2026-11-19:同单号版本递增,取消/修改=v2+
-           v_op,
-           r.APPLYER_NUMBER,
-           r.LEAVE_TYPE_BPM,
-           v_start,
-           v_end,
-           r.DURATION,
-           'HOUR',
-           r.LEAVESTARTTIMESLOT,
-           r.LEAVEENDTIMESLOT,
-           v_app,
-           r.MAPBPMDOCSN,                       -- 修改/取消单关联原单据编号(语义待 BPM 实证)
-           p_batch_id);
-      v_insert := v_insert + 1;
+        DELETE FROM BPM_LEAVE_STG WHERE ROWID = r.stg_rowid;
+        v_insert := v_insert + 1;
+      EXCEPTION
+        WHEN OTHERS THEN
+          ROLLBACK TO sp_stg_row;
+          v_err := v_err + 1;
+          DBMS_OUTPUT.PUT_LINE('sp_stage_to_raw 行异常跳过 DOC=' ||
+                               NVL(r.FBPMDOCSN, 'NULL') || ' ERR=' || SUBSTR(SQLERRM, 1, 200));
+      END;
     END LOOP;
 
-    DELETE FROM BPM_LEAVE_STG;   -- Connect 已在接口开头 truncate,此处再清防重复装载
     COMMIT;
     DBMS_OUTPUT.PUT_LINE('sp_stage_to_raw 批次 ' || p_batch_id ||
                          ' 扫描 ' || v_scan || ' / 插入 ' || v_insert ||
-                         ' / 跳过 ' || v_skip);
+                         ' / 跳过 ' || v_skip || ' / 行异常保留在STG ' || v_err);
   EXCEPTION
     WHEN OTHERS THEN
       ROLLBACK;
@@ -1444,8 +1452,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     -- 仅保留 APPROVE_TIME 最新单据的任务可执行,其余置异常(不同单据之间裁决)
     UPDATE LEAVE_DAILY_DETAIL d
        SET EXCEPTION_FLAG   = 'Y',
-           EXCEPTION_REASON = NVL(d.EXCEPTION_REASON || ';', '') ||
-                              '同一批次同人同日存在更晚审批的单据,本任务被裁决不执行(需求3.10)',
+           EXCEPTION_REASON = SUBSTR(NVL(d.EXCEPTION_REASON || ';', '') ||
+                              '同一批次同人同日存在更晚审批的单据,本任务被裁决不执行(需求3.10)', 1, 4000),
            UPDATED_TIME     = SYSDATE
      WHERE d.BATCH_ID = p_batch_id
        AND d.EXCEPTION_FLAG = 'N'
@@ -1470,7 +1478,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
                               WHERE r2.DOC_NO = d.DOC_NO
                                 AND r2.DOC_VERSION = d.DOC_VERSION));
 
-    refresh_doc_status;
+    refresh_doc_status(p_batch_id);
     DELETE FROM LEAVE_EXTRACT_TMP WHERE BATCH_ID = p_batch_id;  -- 清除已处理行
     COMMIT;
   EXCEPTION
@@ -1486,16 +1494,23 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
   -- --------------------------------------------------------------------------
   -- refresh_doc_status 实现:见包头注释(需求7、需求9)
   -- --------------------------------------------------------------------------
-  PROCEDURE refresh_doc_status IS
+  PROCEDURE refresh_doc_status(p_batch_id IN VARCHAR2 DEFAULT NULL) IS
   BEGIN
+    -- 2026-12-17 修复: 传入 p_batch_id 时仅聚合本批涉及的单据(DOC_NO, DOC_VERSION)
     MERGE INTO LEAVE_DOC_STATUS s
-    USING (SELECT DOC_NO, DOC_VERSION,
-                  MAX(EMPLOYEE_NO) AS EMPLOYEE_NO,
+    USING (SELECT d1.DOC_NO, d1.DOC_VERSION,
+                  MAX(d1.EMPLOYEE_NO) AS EMPLOYEE_NO,
                   COUNT(*) AS TOTAL_CNT,
-                  SUM(CASE WHEN STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                  SUM(CASE WHEN d1.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
                            THEN 1 ELSE 0 END) AS SUCCESS_CNT
-             FROM LEAVE_DAILY_DETAIL
-            GROUP BY DOC_NO, DOC_VERSION) d
+             FROM LEAVE_DAILY_DETAIL d1
+            WHERE p_batch_id IS NULL
+               OR EXISTS (SELECT 1
+                            FROM LEAVE_DAILY_DETAIL db
+                           WHERE db.BATCH_ID    = p_batch_id
+                             AND db.DOC_NO      = d1.DOC_NO
+                             AND db.DOC_VERSION = d1.DOC_VERSION)
+            GROUP BY d1.DOC_NO, d1.DOC_VERSION) d
     ON (s.DOC_NO = d.DOC_NO AND s.DOC_VERSION = d.DOC_VERSION)
     WHEN MATCHED THEN
       UPDATE SET

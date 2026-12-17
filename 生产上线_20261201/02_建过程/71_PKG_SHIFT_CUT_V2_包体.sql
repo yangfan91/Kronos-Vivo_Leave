@@ -7,7 +7,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
   --   FALSE = 阶段A：全日请假仍走"删整班"，部分请假只算参数写 HOLD 挂起（不改状态）
   --           —— KNI 的 AmountInTime 映射没配好时必须用这个，否则部分切割明细全卡 RETRY。
   --   TRUE  = 阶段B：KNI 配好并验收后改 TRUE 重编译，才真下发隐藏段。
-  G_HIDE_ENABLED CONSTANT BOOLEAN := FALSE;
+  -- 2026-12-17 修复: 生产 IF5 仅配了 S18_M6_HideShift(筛选 SHIFT_AFTER LIKE 'HIDE:%'),
+  -- 必须置 TRUE 才下发隐藏段, 否则全日/半天切割均被 S18 跳过。
+  G_HIDE_ENABLED CONSTANT BOOLEAN := TRUE;
 
   -- ★开关2：HideHours 口径
   --   FALSE = 实际请假时长（ACT_END-ACT_START），不含午休（推荐）
@@ -581,7 +583,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     END LOOP;
 
     BEGIN
-      pkg_leave_parse.refresh_doc_status;
+      pkg_leave_parse.refresh_doc_status(p_batch_id);
     EXCEPTION
       WHEN OTHERS THEN NULL;
     END;

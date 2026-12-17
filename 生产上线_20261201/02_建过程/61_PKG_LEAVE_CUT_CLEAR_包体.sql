@@ -208,15 +208,24 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
             v_ng := v_ng + 1;
 
           ELSE
-            -- -1 查询失败：保守放行（与 M7 NOT_VERIFIABLE 同口径），留痕转人工复核
+            -- 2026-12-17 修复(Fail-Closed): 排班视图查询失败(-1)不得直接放行 S10,
+            -- 否则若未清干净会导致 S10 重复插班。本任务与对应 RESTORE_SHIFT 同步置 RETRY, 阻断本轮插班。
             UPDATE LEAVE_DAILY_DETAIL
-               SET STATUS = 'SUCCESS',
+               SET STATUS = 'RETRY',
+                   EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                     'S09D排班视图查询失败(-1),已阻断S10插班待重试', 1, 4000),
                    UPDATED_TIME = SYSDATE
              WHERE DETAIL_ID = r.DETAIL_ID;
-            pr_log2(r.DETAIL_ID, 'SUCCESS', p_batch_id,
-                    'NOT_VERIFIABLE:排班视图查询失败,按已下发收口,请人工复核',
+            UPDATE LEAVE_DAILY_DETAIL
+               SET STATUS = 'RETRY',
+                   UPDATED_TIME = SYSDATE
+             WHERE DETAIL_ID = r.REF_DETAIL_ID
+               AND TASK_TYPE = 'RESTORE_SHIFT'
+               AND STATUS = 'PROCESSING';
+            pr_log2(r.DETAIL_ID, 'RETRY', p_batch_id,
+                    'Fail-Closed:排班视图查询失败(-1),已阻断S10插班并置RETRY',
                     'ERR:SHIFTASSIGNMNT');
-            v_nv := v_nv + 1;
+            v_ng := v_ng + 1;
           END IF;
         END IF;
       EXCEPTION

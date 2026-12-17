@@ -126,6 +126,7 @@ CREATE OR REPLACE PACKAGE pkg_leave_parse IS
   -- 说明:全部明细 SUCCESS → COMPLETED;部分成功 → PARTIAL;否则 PROCESSING。
   --       明细级异常行(EXCEPTION_FLAG='Y')永远不会 SUCCESS,单据因此不会误完成。
   -- --------------------------------------------------------------------------
-  PROCEDURE refresh_doc_status;
+  -- 2026-12-17 修复: 增加可选入参 p_batch_id(默认 NULL 兼容旧调用), 传批次时仅增量刷新本批单据
+  PROCEDURE refresh_doc_status(p_batch_id IN VARCHAR2 DEFAULT NULL);
 
 END pkg_leave_parse;

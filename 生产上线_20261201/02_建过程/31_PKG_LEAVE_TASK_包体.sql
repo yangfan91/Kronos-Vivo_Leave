@@ -261,12 +261,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
           '<ScheduleItems>' ||
             '<SchedulePayCodeEdit>' ||
               '<Employees>' ||
-                '<PersonIdentity PersonNumber="' || p_employee_no || '"/>' ||
+                '<PersonIdentity PersonNumber="' || DBMS_XMLGEN.CONVERT(p_employee_no) || '"/>' ||
               '</Employees>' ||
-              '<PayCodeName>' || p_paycode || '</PayCodeName>' ||
+              '<PayCodeName>' || DBMS_XMLGEN.CONVERT(p_paycode) || '</PayCodeName>' ||
               '<StartDate>' || TO_CHAR(p_leave_date, 'MM/DD/YYYY') || '</StartDate>' ||
-              '<DisplayTime>' || p_display_time || '</DisplayTime>' ||
-              '<AmountInTime>' || p_amount_time || '</AmountInTime>' ||
+              '<DisplayTime>' || DBMS_XMLGEN.CONVERT(p_display_time) || '</DisplayTime>' ||
+              '<AmountInTime>' || DBMS_XMLGEN.CONVERT(p_amount_time) || '</AmountInTime>' ||
             '</SchedulePayCodeEdit>' ||
           '</ScheduleItems>' ||
         '</Request>' ||
@@ -288,9 +288,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
           '<ScheduleItems>' ||
             '<SchedulePayCodeEdit>' ||
               '<Employees>' ||
-                '<PersonIdentity PersonNumber="' || p_employee_no || '"/>' ||
+                '<PersonIdentity PersonNumber="' || DBMS_XMLGEN.CONVERT(p_employee_no) || '"/>' ||
               '</Employees>' ||
-              '<PayCodeName>' || p_paycode || '</PayCodeName>' ||
+              '<PayCodeName>' || DBMS_XMLGEN.CONVERT(p_paycode) || '</PayCodeName>' ||
               '<DateSpan>' ||
                 '<StartDate>' || TO_CHAR(p_date_from, 'MM/DD/YYYY') || '</StartDate>' ||
                 '<EndDate>' || TO_CHAR(p_date_to, 'MM/DD/YYYY') || '</EndDate>' ||
@@ -312,13 +312,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     RETURN
       '<?xml version="1.0" encoding="UTF-8"?>' ||
       '<Kronos_WFC Version="8.1">' ||
-        '<Request Action="' || p_action || '">' ||
+        '<Request Action="' || DBMS_XMLGEN.CONVERT(p_action) || '">' ||
           '<ScheduleItems>' ||
             '<Shift>' ||
               '<Employees>' ||
-                '<PersonIdentity PersonNumber="' || p_employee_no || '"/>' ||
+                '<PersonIdentity PersonNumber="' || DBMS_XMLGEN.CONVERT(p_employee_no) || '"/>' ||
               '</Employees>' ||
-              '<ShiftCodeName>' || p_shift_code || '</ShiftCodeName>' ||
+              '<ShiftCodeName>' || DBMS_XMLGEN.CONVERT(p_shift_code) || '</ShiftCodeName>' ||
               '<StartDate>' || TO_CHAR(p_leave_date, 'MM/DD/YYYY') || '</StartDate>' ||
             '</Shift>' ||
           '</ScheduleItems>' ||
