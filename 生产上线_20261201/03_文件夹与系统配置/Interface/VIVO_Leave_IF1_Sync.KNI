@@ -1,9 +1,9 @@
 <?xml version='1.0' encoding='utf-8' ?>
 <!-- Connect Interface File -->
 <Interface>
-<FileFingerprint>[2450650712]</FileFingerprint>
+<FileFingerprint>[3752505819]</FileFingerprint>
 <Version>[8.1.7.1378]</Version>
-<Modified>46372</Modified>
+<Modified>46373</Modified>
 <FileName>[D:\Kronos\InterfaceDesigner\VIVO_Leave_IF1_Sync.KNI]</FileName>
 <RegisteredFingerprint></RegisteredFingerprint>
 <CurrentFingerprint></CurrentFingerprint>
@@ -70,7 +70,7 @@
 <InterfaceOverrideOptions>0</InterfaceOverrideOptions>
 <StepType>0</StepType>
 <LinkOrCommand>[VIVO_Leave_C02_PaycodeCfg.KNX]</LinkOrCommand>
-<LinkValidationStamp>1754472973</LinkValidationStamp>
+<LinkValidationStamp>-1939479647</LinkValidationStamp>
 <LinkRunOptionsType>
 <RunOptions>
 <LinkConfirm>0</LinkConfirm>
@@ -160,7 +160,7 @@
 <InterfaceOverrideOptions>0</InterfaceOverrideOptions>
 <StepType>0</StepType>
 <LinkOrCommand>[VIVO_Leave_S01_LoadBPMToSTG.KNX]</LinkOrCommand>
-<LinkValidationStamp>400399957</LinkValidationStamp>
+<LinkValidationStamp>-576747260</LinkValidationStamp>
 <LinkRunOptionsType>
 <RunOptions>
 <LinkConfirm>0</LinkConfirm>

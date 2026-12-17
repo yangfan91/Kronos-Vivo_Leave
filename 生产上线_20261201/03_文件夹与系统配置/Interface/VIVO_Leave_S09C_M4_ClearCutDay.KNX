@@ -1,35 +1,35 @@
 <?xml version='1.0' encoding='utf-8' ?>
 <!-- Connect Link File -->
 <Link>
-<FileFingerprint>[0733289060]</FileFingerprint>
-<FullName>[VIVO_Leave_S09C_M4_ClearCutDay.KNX]</FullName>
+<FileFingerprint>[0640408677]</FileFingerprint>
+<FullName>[D:\Kronos\InterfaceDesigner\VIVO_Leave_S09C_M4_ClearCutDay_new.KNX]</FullName>
 <Version>[8.1.7.1378]</Version>
-<Modified>46352</Modified>
-<VailidationStamp>-1963998611</VailidationStamp>
+<Modified>46373</Modified>
+<VailidationStamp>1169059413</VailidationStamp>
 <ActiveEmpsOnly>1</ActiveEmpsOnly>
 <ADPBatchNumber>50</ADPBatchNumber>
 <ADPCompany></ADPCompany>
-<ADPFileType>0</ADPFileType>
+<ADPFileType>1</ADPFileType>
 <ADPBatchVariableData>[,50]</ADPBatchVariableData>
-<DestinationPassword>[3G273C3@3C26]</DestinationPassword>
+<DestinationPassword></DestinationPassword>
 <OutputFile>[Default XML API Connection]</OutputFile>
 <OutputFolderName></OutputFolderName>
 <DestinationType>9</DestinationType>
-<DestinationUser>[SuperUser]</DestinationUser>
-<SourcePassword>[6F6D060C111705026@]</SourcePassword>
+<DestinationUser></DestinationUser>
+<SourcePassword></SourcePassword>
 <InputFile>[Default Database Connection]</InputFile>
 <SourceConnection></SourceConnection>
-<InputFolderName>[&lt;:Folder&gt;]</InputFolderName>
+<InputFolderName></InputFolderName>
 <SourceSchemaName></SourceSchemaName>
 <SourceType>4</SourceType>
-<SourceUser>[&lt;:S_DBUSER&gt;]</SourceUser>
+<SourceUser></SourceUser>
 <SourceLogResponseName></SourceLogResponseName>
 <SourceXMLDBVersion></SourceXMLDBVersion>
 <SourceXMLDataType></SourceXMLDataType>
 <SourceXMLAction></SourceXMLAction>
 <SourceXMLFields>
 </SourceXMLFields>
-<Description>[还原需要修改的班次]</Description>
+<Description></Description>
 <Delimiter>[,]</Delimiter>
 <VariableFields>
 <OutputField>
@@ -37,8 +37,6 @@
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
 <ActionCode>0</ActionCode>
-<LookupColumn>2</LookupColumn>
-<ReturnColumn>1</ReturnColumn>
 <UField>
 <SourceField>
 <Field>2</Field>
@@ -98,79 +96,6 @@
 </SourceField>
 </UField>
 <SourceProfile></SourceProfile>
-<TableName>[PERSONDATA.CS]</TableName>
-<Text>[0]</Text>
-<DateFormat>[c]</DateFormat>
-<PCDateFormat></PCDateFormat>
-<FormattedNumericValue></FormattedNumericValue>
-<Calculations>
-<Calculation>
-<OutputField>
-<OutputField>
-<Name>[:PERSONNUM-&gt;Assign String]</Name>
-<FillChar>[ ]</FillChar>
-<DecimalPlaces>2</DecimalPlaces>
-<ActionCode>0</ActionCode>
-<UField>
-<SourceField>
-<Field>3</Field>
-<SubField>10</SubField>
-<SourceFieldUndefined>1</SourceFieldUndefined>
-<SubParse>1</SubParse>
-<LengthVariable></LengthVariable>
-<OffsetVariable></OffsetVariable>
-<NamePieceVariable></NamePieceVariable>
-<XMLFieldName></XMLFieldName>
-<XMLRecordInterval></XMLRecordInterval>
-<TextOrVariable></TextOrVariable>
-</SourceField>
-<SourceField>
-<SourceFieldUndefined>1</SourceFieldUndefined>
-<LengthVariable></LengthVariable>
-<OffsetVariable></OffsetVariable>
-<NamePieceVariable></NamePieceVariable>
-<XMLFieldName></XMLFieldName>
-<XMLRecordInterval></XMLRecordInterval>
-<TextOrVariable></TextOrVariable>
-</SourceField>
-<SourceField>
-<SourceFieldUndefined>1</SourceFieldUndefined>
-<LengthVariable></LengthVariable>
-<OffsetVariable></OffsetVariable>
-<NamePieceVariable></NamePieceVariable>
-<XMLFieldName></XMLFieldName>
-<XMLRecordInterval></XMLRecordInterval>
-<TextOrVariable></TextOrVariable>
-</SourceField>
-<SourceField>
-<SourceFieldUndefined>1</SourceFieldUndefined>
-<LengthVariable></LengthVariable>
-<OffsetVariable></OffsetVariable>
-<NamePieceVariable></NamePieceVariable>
-<XMLFieldName></XMLFieldName>
-<XMLRecordInterval></XMLRecordInterval>
-<TextOrVariable></TextOrVariable>
-</SourceField>
-<SourceField>
-<SourceFieldUndefined>1</SourceFieldUndefined>
-<LengthVariable></LengthVariable>
-<OffsetVariable></OffsetVariable>
-<NamePieceVariable></NamePieceVariable>
-<XMLFieldName></XMLFieldName>
-<XMLRecordInterval></XMLRecordInterval>
-<TextOrVariable></TextOrVariable>
-</SourceField>
-<SourceField>
-<SourceFieldUndefined>1</SourceFieldUndefined>
-<LengthVariable></LengthVariable>
-<OffsetVariable></OffsetVariable>
-<NamePieceVariable></NamePieceVariable>
-<XMLFieldName></XMLFieldName>
-<XMLRecordInterval></XMLRecordInterval>
-<TextOrVariable></TextOrVariable>
-</SourceField>
-</UField>
-<SourceProfile></SourceProfile>
 <TableName></TableName>
 <Text></Text>
 <DateFormat>[c]</DateFormat>
@@ -179,7 +104,7 @@
 <Calculations>
 </Calculations>
 <TableName2></TableName2>
-<ProcessInterval>6</ProcessInterval>
+<ProcessInterval>1</ProcessInterval>
 <DateColumn>3</DateColumn>
 <User></User>
 <Password></Password>
@@ -187,44 +112,7 @@
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
 <UserComment></UserComment>
-<UniqueID>19</UniqueID>
-<BatchDataType>3</BatchDataType>
-<ActionDefined>1</ActionDefined>
-<HierarchyName></HierarchyName>
-<RecordElementName></RecordElementName>
-<LRSOutputFieldType>3</LRSOutputFieldType>
-<LabelText></LabelText>
-<CalcComment></CalcComment>
-<Delimiter>[,]</Delimiter>
-<PromptText></PromptText>
-<Expanded>1</Expanded>
-<MappedFolderName></MappedFolderName>
-<UserErrorString></UserErrorString>
-<ErrorVariableName></ErrorVariableName>
-<SourceConnection></SourceConnection>
-<Namespace></Namespace>
-</OutputField>
-</OutputField>
-<Operation>6</Operation>
-<CharToAdd></CharToAdd>
-<NumCharToAdd></NumCharToAdd>
-<SubstrStartPosVar></SubstrStartPosVar>
-<SubstrLenVar></SubstrLenVar>
-<SearchStr></SearchStr>
-<ReplaceStr></ReplaceStr>
-</Calculation>
-</Calculations>
-<TableName2></TableName2>
-<ProcessInterval>1</ProcessInterval>
-<DateColumn>3</DateColumn>
-<User></User>
-<Password></Password>
-<SqlText>[:formatBadgeNum]</SqlText>
-<QueryDatabase></QueryDatabase>
-<CalcErrorAction>3</CalcErrorAction>
-<TableSourceType>1</TableSourceType>
-<UserComment></UserComment>
-<UniqueID>222</UniqueID>
+<UniqueID>262</UniqueID>
 <BatchDataType>3</BatchDataType>
 <ActionDefined>1</ActionDefined>
 <HierarchyName></HierarchyName>
@@ -243,6 +131,7 @@
 </OutputField>
 <OutputField>
 <Name>[:ShiftDate]</Name>
+<Type>2</Type>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
 <ActionCode>0</ActionCode>
@@ -307,7 +196,7 @@
 <SourceProfile></SourceProfile>
 <TableName></TableName>
 <Text></Text>
-<DateFormat>[c]</DateFormat>
+<DateFormat>[yyyy-mm-dd]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
 <Calculations>
@@ -321,7 +210,7 @@
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
 <UserComment></UserComment>
-<UniqueID>223</UniqueID>
+<UniqueID>264</UniqueID>
 <BatchDataType>3</BatchDataType>
 <ActionDefined>1</ActionDefined>
 <HierarchyName></HierarchyName>
@@ -348,7 +237,7 @@
 <Table></Table>
 <Type>1</Type>
 <UserComment></UserComment>
-<UniqueID>16</UniqueID>
+<UniqueID>330</UniqueID>
 <Qualifiers>
 </Qualifiers>
 <OutputFields>
@@ -1424,7 +1313,7 @@
 <CalcComment></CalcComment>
 <Delimiter>[,]</Delimiter>
 <PromptText></PromptText>
-<Expanded>0</Expanded>
+<Expanded>1</Expanded>
 <MappedFolderName></MappedFolderName>
 <UserErrorString></UserErrorString>
 <ErrorVariableName></ErrorVariableName>
@@ -6689,7 +6578,7 @@
 </UField>
 <SourceProfile></SourceProfile>
 <TableName></TableName>
-<Text>[:PERSONNUM]</Text>
+<Text>[:PersonNum]</Text>
 <DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
@@ -7110,7 +6999,7 @@
 <CalcComment></CalcComment>
 <Delimiter>[,]</Delimiter>
 <PromptText></PromptText>
-<Expanded>0</Expanded>
+<Expanded>1</Expanded>
 <MappedFolderName></MappedFolderName>
 <UserErrorString></UserErrorString>
 <ErrorVariableName></ErrorVariableName>
@@ -8000,13 +7889,11 @@
 </OutputField>
 <OutputField>
 <Name>[EndDate]</Name>
-<Type>2</Type>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>0</ActionCode>
+<ActionCode>9</ActionCode>
 <UField>
 <SourceField>
-<Field>3</Field>
 <SourceFieldUndefined>1</SourceFieldUndefined>
 <LengthVariable></LengthVariable>
 <OffsetVariable></OffsetVariable>
@@ -8063,8 +7950,8 @@
 </UField>
 <SourceProfile></SourceProfile>
 <TableName></TableName>
-<Text></Text>
-<DateFormat>[YYYY-MM-DD]</DateFormat>
+<Text>[:EndDate]</Text>
+<DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
 <Calculations>
@@ -8102,13 +7989,11 @@
 </OutputField>
 <OutputField>
 <Name>[EndTime]</Name>
-<Type>2</Type>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>0</ActionCode>
+<ActionCode>1</ActionCode>
 <UField>
 <SourceField>
-<Field>3</Field>
 <SourceFieldUndefined>1</SourceFieldUndefined>
 <LengthVariable></LengthVariable>
 <OffsetVariable></OffsetVariable>
@@ -8166,7 +8051,7 @@
 <SourceProfile></SourceProfile>
 <TableName></TableName>
 <Text></Text>
-<DateFormat>[HH:MM]</DateFormat>
+<DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
 <Calculations>
@@ -8187,7 +8072,6 @@
 <NextChild>81</NextChild>
 <PrevChild>79</PrevChild>
 <Required>1</Required>
-<ActionDefined>1</ActionDefined>
 <HierarchyName>[PartialShiftItems.ScheduleShiftSwap.EndTime]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -8204,13 +8088,11 @@
 </OutputField>
 <OutputField>
 <Name>[StartDate]</Name>
-<Type>2</Type>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>0</ActionCode>
+<ActionCode>1</ActionCode>
 <UField>
 <SourceField>
-<Field>2</Field>
 <SourceFieldUndefined>1</SourceFieldUndefined>
 <LengthVariable></LengthVariable>
 <OffsetVariable></OffsetVariable>
@@ -8268,7 +8150,7 @@
 <SourceProfile></SourceProfile>
 <TableName></TableName>
 <Text></Text>
-<DateFormat>[YYYY-MM-DD]</DateFormat>
+<DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
 <Calculations>
@@ -8289,7 +8171,6 @@
 <NextChild>82</NextChild>
 <PrevChild>80</PrevChild>
 <Required>1</Required>
-<ActionDefined>1</ActionDefined>
 <HierarchyName>[PartialShiftItems.ScheduleShiftSwap.StartDate]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -8306,13 +8187,11 @@
 </OutputField>
 <OutputField>
 <Name>[StartTime]</Name>
-<Type>2</Type>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>0</ActionCode>
+<ActionCode>1</ActionCode>
 <UField>
 <SourceField>
-<Field>2</Field>
 <SourceFieldUndefined>1</SourceFieldUndefined>
 <LengthVariable></LengthVariable>
 <OffsetVariable></OffsetVariable>
@@ -8370,7 +8249,7 @@
 <SourceProfile></SourceProfile>
 <TableName></TableName>
 <Text></Text>
-<DateFormat>[HH:MM]</DateFormat>
+<DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
 <Calculations>
@@ -8390,7 +8269,6 @@
 <FieldID>82</FieldID>
 <PrevChild>81</PrevChild>
 <Required>1</Required>
-<ActionDefined>1</ActionDefined>
 <HierarchyName>[PartialShiftItems.ScheduleShiftSwap.StartTime]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -8476,13 +8354,12 @@
 <Calculation>
 <OutputField>
 <OutputField>
-<Name>[Schedule.QueryDateSpan-&gt;Assign String]</Name>
+<Name>[Span of dates for the schedule-&gt;Assign String]</Name>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
 <ActionCode>9</ActionCode>
 <UField>
 <SourceField>
-<Field>2</Field>
 <SourceFieldUndefined>1</SourceFieldUndefined>
 <LengthVariable></LengthVariable>
 <OffsetVariable></OffsetVariable>
@@ -8554,7 +8431,7 @@
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
 <UserComment></UserComment>
-<UniqueID>84</UniqueID>
+<UniqueID>269</UniqueID>
 <BatchDataType>3</BatchDataType>
 <ActionDefined>1</ActionDefined>
 <HierarchyName></HierarchyName>
@@ -8645,7 +8522,7 @@
 </UField>
 <SourceProfile></SourceProfile>
 <TableName></TableName>
-<Text>[ - ]</Text>
+<Text>[-]</Text>
 <DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
@@ -8660,7 +8537,7 @@
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
 <UserComment></UserComment>
-<UniqueID>85</UniqueID>
+<UniqueID>270</UniqueID>
 <BatchDataType>3</BatchDataType>
 <ActionDefined>1</ActionDefined>
 <HierarchyName></HierarchyName>
@@ -8689,7 +8566,7 @@
 <Calculation>
 <OutputField>
 <OutputField>
-<Name>[Schedule.QueryDateSpan-&gt;Build String]</Name>
+<Name>[Span of dates for the schedule-&gt;Build String]</Name>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
 <ActionCode>9</ActionCode>
@@ -8766,7 +8643,7 @@
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
 <UserComment></UserComment>
-<UniqueID>86</UniqueID>
+<UniqueID>271</UniqueID>
 <BatchDataType>3</BatchDataType>
 <ActionDefined>1</ActionDefined>
 <HierarchyName></HierarchyName>
@@ -9700,7 +9577,7 @@
 <CalcComment></CalcComment>
 <Delimiter>[,]</Delimiter>
 <PromptText></PromptText>
-<Expanded>1</Expanded>
+<Expanded>0</Expanded>
 <MappedFolderName></MappedFolderName>
 <UserErrorString></UserErrorString>
 <ErrorVariableName></ErrorVariableName>
@@ -12444,7 +12321,7 @@
 <CalcComment></CalcComment>
 <Delimiter>[,]</Delimiter>
 <PromptText></PromptText>
-<Expanded>1</Expanded>
+<Expanded>0</Expanded>
 <MappedFolderName></MappedFolderName>
 <UserErrorString></UserErrorString>
 <ErrorVariableName></ErrorVariableName>
@@ -12530,7 +12407,7 @@
 <CalcErrorAction>3</CalcErrorAction>
 <FieldEnabled>0</FieldEnabled>
 <UserComment></UserComment>
-<UniqueID>124</UniqueID>
+<UniqueID>104</UniqueID>
 <BatchDataType>3</BatchDataType>
 <FieldID>121</FieldID>
 <NextChild>122</NextChild>
@@ -12739,7 +12616,7 @@
 <CalcComment></CalcComment>
 <Delimiter>[,]</Delimiter>
 <PromptText></PromptText>
-<Expanded>1</Expanded>
+<Expanded>0</Expanded>
 <MappedFolderName></MappedFolderName>
 <UserErrorString></UserErrorString>
 <ErrorVariableName></ErrorVariableName>
@@ -13532,7 +13409,7 @@
 <Name>[DisplayTime]</Name>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>1</ActionCode>
+<ActionCode>9</ActionCode>
 <UField>
 <SourceField>
 <SourceFieldUndefined>1</SourceFieldUndefined>
@@ -13591,7 +13468,7 @@
 </UField>
 <SourceProfile></SourceProfile>
 <TableName></TableName>
-<Text></Text>
+<Text>[:StartTime]</Text>
 <DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
@@ -13613,6 +13490,7 @@
 <NextChild>133</NextChild>
 <PrevChild>131</PrevChild>
 <Required>1</Required>
+<ActionDefined>1</ActionDefined>
 <HierarchyName>[ScheduleItems.SchedulePayCodeEdit.DisplayTime]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -13827,7 +13705,7 @@
 <Name>[PersonNumber]</Name>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>1</ActionCode>
+<ActionCode>9</ActionCode>
 <UField>
 <SourceField>
 <SourceFieldUndefined>1</SourceFieldUndefined>
@@ -13886,7 +13764,7 @@
 </UField>
 <SourceProfile></SourceProfile>
 <TableName></TableName>
-<Text></Text>
+<Text>[:PersonNum]</Text>
 <DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
@@ -13907,6 +13785,7 @@
 <FieldID>135</FieldID>
 <NextChild>136</NextChild>
 <IsChoice>1</IsChoice>
+<ActionDefined>1</ActionDefined>
 <HierarchyName>[ScheduleItems.SchedulePayCodeEdit.Employee.PersonIdentity.PersonNumber]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -15257,7 +15136,7 @@
 </UField>
 <SourceProfile></SourceProfile>
 <TableName></TableName>
-<Text></Text>
+<Text>[false]</Text>
 <DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
@@ -15278,6 +15157,7 @@
 <FieldID>149</FieldID>
 <NextChild>150</NextChild>
 <PrevChild>133</PrevChild>
+<ActionDefined>1</ActionDefined>
 <HierarchyName>[ScheduleItems.SchedulePayCodeEdit.IsOverride]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -15355,7 +15235,7 @@
 </UField>
 <SourceProfile></SourceProfile>
 <TableName></TableName>
-<Text></Text>
+<Text>[false]</Text>
 <DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
@@ -15376,6 +15256,7 @@
 <FieldID>150</FieldID>
 <NextChild>151</NextChild>
 <PrevChild>149</PrevChild>
+<ActionDefined>1</ActionDefined>
 <HierarchyName>[ScheduleItems.SchedulePayCodeEdit.IsOverrideAccrual]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -15453,7 +15334,7 @@
 </UField>
 <SourceProfile></SourceProfile>
 <TableName></TableName>
-<Text></Text>
+<Text>[false]</Text>
 <DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
@@ -15474,6 +15355,7 @@
 <FieldID>151</FieldID>
 <NextChild>152</NextChild>
 <PrevChild>150</PrevChild>
+<ActionDefined>1</ActionDefined>
 <HierarchyName>[ScheduleItems.SchedulePayCodeEdit.IsPartialOverride]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -16178,7 +16060,7 @@
 <Name>[PayCodeName]</Name>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>1</ActionCode>
+<ActionCode>9</ActionCode>
 <UField>
 <SourceField>
 <SourceFieldUndefined>1</SourceFieldUndefined>
@@ -16237,7 +16119,7 @@
 </UField>
 <SourceProfile></SourceProfile>
 <TableName></TableName>
-<Text></Text>
+<Text>[:PayCode]</Text>
 <DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
@@ -16258,6 +16140,7 @@
 <FieldID>159</FieldID>
 <NextChild>160</NextChild>
 <PrevChild>158</PrevChild>
+<ActionDefined>1</ActionDefined>
 <HierarchyName>[ScheduleItems.SchedulePayCodeEdit.PayCodeName]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -16276,7 +16159,7 @@
 <Name>[StartDate]</Name>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>1</ActionCode>
+<ActionCode>9</ActionCode>
 <UField>
 <SourceField>
 <SourceFieldUndefined>1</SourceFieldUndefined>
@@ -16335,7 +16218,7 @@
 </UField>
 <SourceProfile></SourceProfile>
 <TableName></TableName>
-<Text></Text>
+<Text>[:ShiftDate]</Text>
 <DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
@@ -16356,6 +16239,7 @@
 <FieldID>160</FieldID>
 <NextChild>161</NextChild>
 <PrevChild>159</PrevChild>
+<ActionDefined>1</ActionDefined>
 <HierarchyName>[ScheduleItems.SchedulePayCodeEdit.StartDate]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -16657,7 +16541,7 @@
 <CalcComment></CalcComment>
 <Delimiter>[,]</Delimiter>
 <PromptText></PromptText>
-<Expanded>1</Expanded>
+<Expanded>0</Expanded>
 <MappedFolderName></MappedFolderName>
 <UserErrorString></UserErrorString>
 <ErrorVariableName></ErrorVariableName>
@@ -20469,6 +20353,7 @@
 <SqlText></SqlText>
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
+<FieldEnabled>0</FieldEnabled>
 <UserComment></UserComment>
 <UniqueID>205</UniqueID>
 <BatchDataType>3</BatchDataType>
@@ -20777,7 +20662,7 @@
 <CalcComment></CalcComment>
 <Delimiter>[,]</Delimiter>
 <PromptText></PromptText>
-<Expanded>0</Expanded>
+<Expanded>1</Expanded>
 <MappedFolderName></MappedFolderName>
 <UserErrorString></UserErrorString>
 <ErrorVariableName></ErrorVariableName>
@@ -21469,13 +21354,11 @@
 </OutputField>
 <OutputField>
 <Name>[EffectiveDate]</Name>
-<Type>2</Type>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>0</ActionCode>
+<ActionCode>1</ActionCode>
 <UField>
 <SourceField>
-<Field>2</Field>
 <SourceFieldUndefined>1</SourceFieldUndefined>
 <LengthVariable></LengthVariable>
 <OffsetVariable></OffsetVariable>
@@ -21533,7 +21416,7 @@
 <SourceProfile></SourceProfile>
 <TableName></TableName>
 <Text></Text>
-<DateFormat>[YYYY-MM-DD]</DateFormat>
+<DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
 <Calculations>
@@ -21554,7 +21437,6 @@
 <NextChild>214</NextChild>
 <PrevChild>205</PrevChild>
 <Required>1</Required>
-<ActionDefined>1</ActionDefined>
 <HierarchyName>[TransferEmployees.TransferEmployee.EffectiveDate]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -21767,13 +21649,11 @@
 </OutputField>
 <OutputField>
 <Name>[TransferStartTime]</Name>
-<Type>2</Type>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>0</ActionCode>
+<ActionCode>1</ActionCode>
 <UField>
 <SourceField>
-<Field>2</Field>
 <SourceFieldUndefined>1</SourceFieldUndefined>
 <LengthVariable></LengthVariable>
 <OffsetVariable></OffsetVariable>
@@ -21831,7 +21711,7 @@
 <SourceProfile></SourceProfile>
 <TableName></TableName>
 <Text></Text>
-<DateFormat>[HH:MM]</DateFormat>
+<DateFormat>[c]</DateFormat>
 <PCDateFormat></PCDateFormat>
 <FormattedNumericValue></FormattedNumericValue>
 <Calculations>
@@ -21852,7 +21732,6 @@
 <NextChild>217</NextChild>
 <PrevChild>215</PrevChild>
 <Required>1</Required>
-<ActionDefined>1</ActionDefined>
 <HierarchyName>[TransferEmployees.TransferEmployee.TransferStartTime]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -21871,10 +21750,9 @@
 <Name>[WorkRuleName]</Name>
 <FillChar>[ ]</FillChar>
 <DecimalPlaces>2</DecimalPlaces>
-<ActionCode>0</ActionCode>
+<ActionCode>1</ActionCode>
 <UField>
 <SourceField>
-<Field>5</Field>
 <SourceFieldUndefined>1</SourceFieldUndefined>
 <LengthVariable></LengthVariable>
 <OffsetVariable></OffsetVariable>
@@ -21951,7 +21829,6 @@
 <BatchDataType>3</BatchDataType>
 <FieldID>217</FieldID>
 <PrevChild>216</PrevChild>
-<ActionDefined>1</ActionDefined>
 <HierarchyName>[TransferEmployees.TransferEmployee.WorkRuleName]</HierarchyName>
 <RecordElementName></RecordElementName>
 <LRSOutputFieldType>3</LRSOutputFieldType>
@@ -22074,12 +21951,12 @@
 </LookupTables>
 <InputDelimiter>[,]</InputDelimiter>
 <BatchSuffix>1</BatchSuffix>
-<LastItemID>224</LastItemID>
+<LastItemID>271</LastItemID>
 <LRSName></LRSName>
 <WTKDBVersion>[8.1.7]</WTKDBVersion>
-<XMLRecordBufSize>5</XMLRecordBufSize>
+<XMLRecordBufSize>1</XMLRecordBufSize>
 <LinkVersion></LinkVersion>
-<TABatchName>[ScheduleDelete4]</TABatchName>
+<TABatchName>[VIVO_Leave_S09C_M4_ClearCutDay]</TABatchName>
 <UseJobs>0</UseJobs>
 <AuditLog>
 <AuditLogData>
@@ -22101,10 +21978,9 @@
 <SchemaLocNamespace></SchemaLocNamespace>
 <SrcCreationSchema></SrcCreationSchema>
 <SrcSavedWithSchema></SrcSavedWithSchema>
-<DstCreationSchema>[6.0.11.212]</DstCreationSchema>
+<DstCreationSchema>[8.0]</DstCreationSchema>
 <DstSavedWithSchema>[8.1.7.1378]</DstSavedWithSchema>
 <RecordFieldSize></RecordFieldSize>
-<SourceEncodingType>2</SourceEncodingType>
 <UsePayrollPrep>0</UsePayrollPrep>
 <SourceSubType></SourceSubType>
 <SrcWebService></SrcWebService>

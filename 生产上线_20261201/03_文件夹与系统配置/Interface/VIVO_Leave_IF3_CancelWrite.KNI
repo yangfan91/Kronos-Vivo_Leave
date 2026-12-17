@@ -1,10 +1,10 @@
 <?xml version='1.0' encoding='utf-8' ?>
 <!-- Connect Interface File -->
 <Interface>
-<FileFingerprint>[1431105660]</FileFingerprint>
+<FileFingerprint>[0873089909]</FileFingerprint>
 <Version>[8.1.7.1378]</Version>
-<Modified>46352</Modified>
-<FileName>[D:\72136132\Desktop\newInterface\VIVO_Leave_IF3_CancelWrite.KNI]</FileName>
+<Modified>46373</Modified>
+<FileName>[D:\Kronos\InterfaceDesigner\VIVO_Leave_IF3_CancelWrite.KNI]</FileName>
 <RegisteredFingerprint></RegisteredFingerprint>
 <CurrentFingerprint></CurrentFingerprint>
 <Signature></Signature>
@@ -50,7 +50,7 @@
 <RenameLRS>2</RenameLRS>
 <LRSName></LRSName>
 <OutputXMLUseSSL>0</OutputXMLUseSSL>
-<XMLUseTA>0</XMLUseTA>
+<XMLUseTA>2</XMLUseTA>
 <XMLTABatchName></XMLTABatchName>
 <SourceUser></SourceUser>
 <SourcePassword></SourcePassword>
@@ -230,7 +230,7 @@
 <RenameLRS>2</RenameLRS>
 <LRSName></LRSName>
 <OutputXMLUseSSL>0</OutputXMLUseSSL>
-<XMLUseTA>0</XMLUseTA>
+<XMLUseTA>2</XMLUseTA>
 <XMLTABatchName></XMLTABatchName>
 <SourceUser></SourceUser>
 <SourcePassword></SourcePassword>
@@ -275,7 +275,7 @@
 <RenameLRS>2</RenameLRS>
 <LRSName></LRSName>
 <OutputXMLUseSSL>0</OutputXMLUseSSL>
-<XMLUseTA>0</XMLUseTA>
+<XMLUseTA>2</XMLUseTA>
 <XMLTABatchName></XMLTABatchName>
 <SourceUser></SourceUser>
 <SourcePassword></SourcePassword>
@@ -295,7 +295,7 @@
 <InterfaceOverrideOptions>0</InterfaceOverrideOptions>
 <StepType>0</StepType>
 <LinkOrCommand>[VIVO_Leave_S09C_M4_ClearCutDay.KNX]</LinkOrCommand>
-<LinkValidationStamp>-1963998611</LinkValidationStamp>
+<LinkValidationStamp>1169059413</LinkValidationStamp>
 <LinkRunOptionsType>
 <RunOptions>
 <LinkConfirm>0</LinkConfirm>
@@ -321,12 +321,12 @@
 <LRSName></LRSName>
 <OutputXMLUseSSL>2</OutputXMLUseSSL>
 <XMLUseTA>1</XMLUseTA>
-<XMLTABatchName>[ScheduleDelete4]</XMLTABatchName>
-<SourceUser>[&lt;:S_DBUSER&gt;]</SourceUser>
-<SourcePassword>[6F6D060C111705026@]</SourcePassword>
-<OutputUser>[SuperUser]</OutputUser>
-<OutputPassword>[3G273C3@3C26]</OutputPassword>
-<InputFolderName>[&lt;:Folder&gt;]</InputFolderName>
+<XMLTABatchName>[VIVO_Leave_S09C_M4_ClearCutDay]</XMLTABatchName>
+<SourceUser></SourceUser>
+<SourcePassword></SourcePassword>
+<OutputUser></OutputUser>
+<OutputPassword></OutputPassword>
+<InputFolderName></InputFolderName>
 <OutputFolderName></OutputFolderName>
 <SourceXmlConnection></SourceXmlConnection>
 <SrcWebServiceEndpoint></SrcWebServiceEndpoint>
