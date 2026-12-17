@@ -364,4 +364,3 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
 
 END pkg_leave_batch;
 /
-SHOW ERRORS
