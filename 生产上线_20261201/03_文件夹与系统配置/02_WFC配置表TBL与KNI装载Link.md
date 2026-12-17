@@ -2,7 +2,7 @@
 
 > 目的：客户在 WFC 界面维护“假种映射”和“付码配置”，**不碰数据库**。
 > 链路：`WFC 表格 .TBL` →（C01/C02 Link）→ `*_STG` 中转表 →（`pkg_leave_cfg_sync`）→ 两张正式表。
-> 口径依据：**76 号（表A 2 列 / 表B 14 列）**——`PAYRULE`/`ENABLED`/`EFFECTIVE_DATE` 已从表A 回迁到表B：`PAYRULE` 在 field# 5（紧跟 `HOLIDAY_PAYCODE`），`ENABLED`/`EFFECTIVE_DATE` 在 field# 12/13，**覆盖 71 号的 5 列/11 列**。
+> 口径依据：**76 号（表A 2 列 / 表B 14 列，实配口径）**——`PAYRULE`/`ENABLED`/`EFFECTIVE_DATE` 已从表A 回迁到表B：`PAYRULE` 在 **field# 2**（紧跟 `KRONOS_LEAVE_CODE`），`WORKDAY/RESTDAY/HOLIDAY_PAYCODE` 为 field# 3/4/5，`ENABLED`/`EFFECTIVE_DATE` 在 field# 12/13，**覆盖 71 号的 5 列/11 列**。
 
 ---
 
@@ -20,10 +20,10 @@
 | field# | 列名 | 说明 |
 |---|---|---|
 | 1 | `KRONOS_LEAVE_CODE` | 逻辑映射名，业务键 |
-| 2 | `WORKDAY_PAYCODE` | 工作日真实付码（非空） |
-| 3 | `RESTDAY_PAYCODE` | 休息日付码，空=同工作日 |
-| 4 | `HOLIDAY_PAYCODE` | 节假日付码，空=回落休息日→工作日 |
-| 5 | `PAYRULE` | 工资规则，可空（空=回退员工视图 PAYRULENAME） |
+| 2 | `PAYRULE` | 工资规则，可空（空=回退员工视图 PAYRULENAME） |
+| 3 | `WORKDAY_PAYCODE` | 工作日真实付码（非空） |
+| 4 | `RESTDAY_PAYCODE` | 休息日付码，空=同工作日 |
+| 5 | `HOLIDAY_PAYCODE` | 节假日付码，空=回落休息日→工作日 |
 | 6 | `MIN_HOURS` | 最小时数 |
 | 7 | `UNIT` | **时数粒度**（0.5/4/8），不是 HOUR/DAY 单位 |
 | 8 | `MAX_HOURS` | 日封顶时数 |
@@ -34,7 +34,7 @@
 | 13 | `EFFECTIVE_DATE` | 生效日期 `YYYY-MM-DD`，可空（仅留痕，不参与过滤） |
 | 14 | `REMARK` | 备注 |
 
-> 本目录已放两份可直接粘贴的样例：`BPM_LEAVE_TYPE_MAP.TBL`（2 列 × 21 行）、`BPM_PAYCODE_CFG.TBL`（14 列 × 21 行）。
+> 本目录 `Interface/` 下已放两份可直接粘贴的 `.TBL`：`Interface/BPM_LEAVE_TYPE_MAP.TBL`（2 列 × 20 数据行）、`Interface/BPM_PAYCODE_CFG.TBL`（14 列 × 20 数据行）。
 > 与 `01_建表/70_配置种子数据.sql` 内容等价，**二选一**：要么跑 SQL 灌正式表，要么走 .TBL 导入。
 
 ---
@@ -44,9 +44,9 @@
 1. WFC → **Administration（管理）** → Quick Links → **查找表格**。
 2. **新增**，命名 `BPM_LEAVE_TYPE_MAP.TBL`。
 3. 进入表格编辑器，按 §1.1 从上到下建 **2** 列（全 Text / Variable，长度 Variable）。
-4. 第 1 行填表头（就是列名），第 2 行起填数据。可直接把本目录 `BPM_LEAVE_TYPE_MAP.TBL` 的内容整体粘贴。
+4. 第 1 行填表头（就是列名），第 2 行起填数据。可直接把本目录 `Interface/BPM_LEAVE_TYPE_MAP.TBL` 的内容整体粘贴。
 5. 保存。
-6. 同样建 `BPM_PAYCODE_CFG.TBL`，**14** 列，粘贴 `BPM_PAYCODE_CFG.TBL` 内容，保存。
+6. 同样建 `BPM_PAYCODE_CFG.TBL`，**14** 列，粘贴 `Interface/BPM_PAYCODE_CFG.TBL` 内容，保存。
 7. 检查：两张表的单元格里**不要出现 `&` 开头的值**（WFC 可能当变量）；中文付码中的空格原样保留。
 
 ---
@@ -69,7 +69,7 @@
 | Source | Source Type = `Lookup Table`；Source Table Name = `BPM_PAYCODE_CFG.TBL`；Number of records to skip = `1` |
 | Records/Tables | 输出表 `BPM_PAYCODE_CFG_STG`；Interval = `Record`；Size = `8000`；Fields = `14`；Qualifiers = `0` |
 | Field Definitions | 14 行，Column Name 按 §1.2 顺序 |
-| Functions & Variables | `:cleanup` = Preopen(First) → `TRUNCATE TABLE BPM_PAYCODE_CFG_STG; {Default Database Connection}`；`:load` = Postprocess → `SQL Query: BEGIN pkg_leave_cfg_sync.sp_sync_from_tbl('N'); END; {Default Database Connection}` |
+| Functions & Variables | `:cleanup` = Preopen(First) → `TRUNCATE TABLE BPM_PAYCODE_CFG_STG; {Default Database Connection}`；**不配 `:load`**（已按 §4 方案① 移至 IF1 的 `VIVO_Leave_C03_CfgSync` DB 步统一触发） |
 
 **Field Definitions 逐行（照填，别按列名猜）：**
 
@@ -83,10 +83,10 @@ C02：
 | # | Column Name | Action |
 |---|---|---|
 | 1 | KRONOS_LEAVE_CODE | Transfer field 1:0 |
-| 2 | WORKDAY_PAYCODE | Transfer field 2:0 |
-| 3 | RESTDAY_PAYCODE | Transfer field 3:0 |
-| 4 | HOLIDAY_PAYCODE | Transfer field 4:0 |
-| 5 | PAYRULE | Transfer field 5:0 |
+| 2 | PAYRULE | Transfer field 2:0 |
+| 3 | WORKDAY_PAYCODE | Transfer field 3:0 |
+| 4 | RESTDAY_PAYCODE | Transfer field 4:0 |
+| 5 | HOLIDAY_PAYCODE | Transfer field 5:0 |
 | 6 | MIN_HOURS | Transfer field 6:0 |
 | 7 | UNIT | Transfer field 7:0 |
 | 8 | MAX_HOURS | Transfer field 8:0 |
@@ -147,7 +147,7 @@ SELECT (SELECT COUNT(*) FROM BPM_LEAVE_TYPE_MAP) AS A_CNT,
        (SELECT COUNT(*) FROM BPM_PAYCODE_CFG)    AS B_CNT
   FROM DUAL;
 
--- ④ 列错位自查：抽 3 行看关键列是否落在正确字段（PAYRULE 在第 5 列；ENABLED/EFFECTIVE_DATE 在第 12/13 列）
+-- ④ 列错位自查：抽 3 行看关键列是否落在正确字段（TBL 中 PAYRULE 在第 2 列、WORKDAY 在第 3 列；ENABLED/EFFECTIVE_DATE 在第 12/13 列）
 SELECT BPM_LEAVE_NAME, KRONOS_LEAVE_CODE FROM BPM_LEAVE_TYPE_MAP WHERE ROWNUM <= 3;
 SELECT KRONOS_LEAVE_CODE, WORKDAY_PAYCODE, RESTDAY_PAYCODE, HOLIDAY_PAYCODE,
        PAYRULE, ENABLED, TO_CHAR(EFFECTIVE_DATE,'YYYY-MM-DD') AS EFFECTIVE_DATE,
@@ -160,7 +160,7 @@ SELECT KRONOS_LEAVE_CODE, WORKDAY_PAYCODE, RESTDAY_PAYCODE, HOLIDAY_PAYCODE,
 - [ ] `BPM_LEAVE_CFG_SYNC_LOG` 最新 `RESULT='OK'`
 - [ ] `WORKDAY_PAYCODE` 是中文付码而不是数字/日期（列错位的典型症状）
 - [ ] `UNIT` 是 0.5/4/8，不是 `HOUR`/`DAY`
-- [ ] 表B 定位：第 5 列 `PAYRULE` 空、第 12 列 `ENABLED`=Y、第 13 列 `EFFECTIVE_DATE` 空（样例数据）
+- [ ] 表B 定位：第 2 列 `PAYRULE` 落入 `PAYRULE` 列、第 3 列 `WORKDAY_PAYCODE` 为中文付码、第 12 列 `ENABLED`=Y、第 13 列 `EFFECTIVE_DATE` 合法或空
 
 ---
 

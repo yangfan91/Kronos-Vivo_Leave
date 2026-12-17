@@ -35,15 +35,19 @@ SELECT 'B', column_id, column_name
 
 
 -- ###########################################################################
--- V3 闸门3：两 STG 列序 = TBL field# 顺序
+-- V3 闸门3：两 STG 列齐全且与 C01/C02 映射一致
 -- ###########################################################################
 SELECT table_name, column_id, column_name
   FROM user_tab_columns
  WHERE table_name IN ('BPM_LEAVE_TYPE_MAP_STG','BPM_PAYCODE_CFG_STG')
  ORDER BY table_name, column_id;
--- 判定：表A STG 2列、表B STG 14列，顺序与 TBL 列头一致（A: BPM_LEAVE_NAME,KRONOS_LEAVE_CODE
---       B: KRONOS_LEAVE_CODE,WORKDAY_PAYCODE,RESTDAY_PAYCODE,HOLIDAY_PAYCODE,PAYRULE,MIN_HOURS,UNIT,MAX_HOURS,SKIP_HOLIDAY,CHECK_SCHEDULE,DEFAULT_START,ENABLED,EFFECTIVE_DATE,REMARK）。
--- 🔴 若顺序不符 → ID 侧 Link 的 Records/Tables → Field Definitions 按 field# 重映射（不认列名）。
+-- 判定：表A STG 2列、表B STG 14列齐全。
+--       说明：WFC Connect 按 Column Name 写入 STG；实际 TBL 与 C02 Field Definitions 列序为：
+--       A: 1=BPM_LEAVE_NAME, 2=KRONOS_LEAVE_CODE
+--       B: 1=KRONOS_LEAVE_CODE, 2=PAYRULE, 3=WORKDAY_PAYCODE, 4=RESTDAY_PAYCODE, 5=HOLIDAY_PAYCODE,
+--          6=MIN_HOURS, 7=UNIT, 8=MAX_HOURS, 9=SKIP_HOLIDAY, 10=CHECK_SCHEDULE, 11=DEFAULT_START,
+--          12=ENABLED, 13=EFFECTIVE_DATE, 14=REMARK。
+-- 🔴 只要 C02 的 Field Definitions(field# 1..14) 与 .TBL 列序一致即可正确落列，无需强求 STG 物理列序一致。
 
 -- V3-补：两 _BAK 必须与正式表同构（同步包按 SELECT * 写 _BAK，列序/类型不一致会报 ORA-00932）
 SELECT b.table_name, b.column_id,

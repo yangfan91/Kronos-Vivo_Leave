@@ -31,7 +31,7 @@
 | 1 | `VIVO_Leave_C01_LeaveTypeMap` | Connect | 见 03-02 §3.1 |
 | 2 | `VIVO_Leave_C02_PaycodeCfg` | Connect | 见 03-02 §3.2 |
 | 3 | `VIVO_Leave_C03_CfgSync` | DB | `BEGIN pkg_leave_cfg_sync.sp_sync_from_tbl('N'); END;`（已加入 IF1；C01/C02 `:load` 均 Disabled） |
-| 4 | `VIVO_Leave_S01_LoadBPMToSTG` | Connect | 从 BPM 库拉数；会先 truncate `BPM_LEAVE_STG`。手工导入场景可 Disabled |
+| 4 | `VIVO_Leave_S01_LoadBPMToSTG` | Connect | 从 BPM 库拉数（**前置要求：WFC 必须预建同名 SQL 数据源 `BPM DB PRO`**）；会先 truncate `BPM_LEAVE_STG`。手工导入场景可 Disabled |
 | 5 | `VIVO_Leave_S02_CreateBatch` | DB | `SELECT pkg_leave_batch.f_run('S02') AS R FROM DUAL` |
 | 6 | `VIVO_Leave_S03_StageToRaw` | DB | `SELECT pkg_leave_batch.f_run('S03') AS R FROM DUAL` |
 

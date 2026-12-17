@@ -1142,7 +1142,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
              v_d.BATCH_ID, v_retry, p_err_msg, p_kronos_record_id, p_api_response);
     END IF;
 
-    pkg_leave_parse.refresh_doc_status;   -- 需求7:随时按明细汇总刷新单据状态
+    pkg_leave_parse.refresh_doc_status(v_d.BATCH_ID);   -- 需求7:按本批增量刷新单据状态
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
@@ -1417,7 +1417,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END LOOP;
     END IF;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
 
     DBMS_OUTPUT.PUT_LINE('sp_after_kni_write 批次 ' || p_batch_id ||
                          ': 核对 ' || v_round || ' 轮, 确认成功 ' || v_ok_cnt ||
@@ -1615,7 +1615,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
@@ -1817,7 +1817,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
 
     DBMS_OUTPUT.PUT_LINE('sp_delete_paycode 批次 ' || p_batch_id ||
                          ': 待处理 ' || NVL(v_targets.COUNT, 0) || ' 条');
@@ -1970,7 +1970,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END LOOP;
     END IF;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
 
     DBMS_OUTPUT.PUT_LINE('sp_after_kni_delete 批次 ' || p_batch_id ||
                          ': 核对 ' || v_round || ' 轮, 确认成功 ' || v_ok_cnt ||
@@ -2174,7 +2174,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
@@ -2234,7 +2234,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
 
     DBMS_OUTPUT.PUT_LINE('sp_after_kni_restore 批次 ' || p_batch_id ||
                          ': 确认成功 ' || v_ok_cnt || ' 条, 未确认 ' || v_fail_cnt || ' 条');
@@ -2356,7 +2356,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
@@ -2412,7 +2412,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END LOOP;
     END IF;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
   EXCEPTION
     WHEN OTHERS THEN
       IF c_kni_cut%ISOPEN THEN

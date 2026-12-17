@@ -35,6 +35,12 @@ SELECT trigger_name, table_name, status
  WHERE trigger_name IN ('TRG_BPM_LEAVE_STG_BI','TRG_LEAVE_IMPORT_STG');
 -- 判据：2 行，STATUS=ENABLED
 
+SELECT index_name, table_name, uniqueness, status
+  FROM user_indexes
+ WHERE index_name IN ('UX_LEAVE_BATCH_ONE_RUN','IDX_DETAIL_BATCH_TASK_STAT','IDX_DETAIL_REF_ID')
+ ORDER BY index_name;
+-- 判据：3 行，STATUS 全 VALID（UX_LEAVE_BATCH_ONE_RUN 为 UNIQUE，用于防并发双 RUNNING 批）
+
 -- ############################################################################
 -- §2 包对象：17 行全部 VALID
 --    PKG_LEAVE_CONST 只有 PACKAGE（无包体，设计如此），其余 8 个包各 2 行
@@ -142,6 +148,9 @@ SELECT (SELECT COUNT(*) FROM user_tables
          WHERE name IN ('PKG_LEAVE_CONST','PKG_LEAVE_PARSE','PKG_LEAVE_TASK',
                'PKG_LEAVE_CFG_SYNC','PKG_LEAVE_FULL_DAY','PKG_LEAVE_CUT_CLEAR',
                'PKG_SHIFT_CUT_V2','PKG_LEAVE_COMPENSATE','PKG_LEAVE_BATCH')) AS 编译错误,
+       (SELECT COUNT(*) FROM user_indexes
+         WHERE index_name IN ('UX_LEAVE_BATCH_ONE_RUN','IDX_DETAIL_BATCH_TASK_STAT','IDX_DETAIL_REF_ID')
+           AND status = 'VALID')                                        AS 关键索引,
        (SELECT COUNT(*) FROM leave_batch WHERE batch_status='RUNNING')  AS RUNNING批,
        (SELECT COUNT(*) FROM BPM_LEAVE_TYPE_MAP)                        AS 配置A行,
        (SELECT COUNT(*) FROM BPM_PAYCODE_CFG)                           AS 配置B行,
@@ -161,7 +170,10 @@ SELECT (SELECT COUNT(*) FROM user_tables
                    WHERE name IN ('PKG_LEAVE_CONST','PKG_LEAVE_PARSE','PKG_LEAVE_TASK',
                          'PKG_LEAVE_CFG_SYNC','PKG_LEAVE_FULL_DAY','PKG_LEAVE_CUT_CLEAR',
                          'PKG_SHIFT_CUT_V2','PKG_LEAVE_COMPENSATE','PKG_LEAVE_BATCH')) = 0
+             AND (SELECT COUNT(*) FROM user_indexes
+                   WHERE index_name IN ('UX_LEAVE_BATCH_ONE_RUN','IDX_DETAIL_BATCH_TASK_STAT','IDX_DETAIL_REF_ID')
+                     AND status = 'VALID') = 3
              AND (SELECT COUNT(*) FROM leave_batch WHERE batch_status='RUNNING') = 0
             THEN 'PASS:DB侧就绪,可配KNI' ELSE 'FAIL:按上列逐项排查' END AS 总判定
   FROM DUAL;
--- 判据：表数=16 / VALID对象=17 / 编译错误=0 / RUNNING批=0 / 总判定=PASS
+-- 判据：表数=16 / VALID对象=17 / 编译错误=0 / 关键索引=3 / RUNNING批=0 / 总判定=PASS
