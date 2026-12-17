@@ -1,0 +1,796 @@
+CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
+
+  -- 碎片阈值：与班次有交集但不足 30 分钟的请假段丢弃
+  C_MIN_SEG_MIN CONSTANT NUMBER := 30;
+
+  -- ★开关1：隐藏段（部分切割）是否已可下发
+  --   FALSE = 阶段A：全日请假仍走"删整班"，部分请假只算参数写 HOLD 挂起（不改状态）
+  --           —— KNI 的 AmountInTime 映射没配好时必须用这个，否则部分切割明细全卡 RETRY。
+  --   TRUE  = 阶段B：KNI 配好并验收后改 TRUE 重编译，才真下发隐藏段。
+  G_HIDE_ENABLED CONSTANT BOOLEAN := FALSE;
+
+  -- ★开关2：HideHours 口径
+  --   FALSE = 实际请假时长（ACT_END-ACT_START），不含午休（推荐）
+  --   TRUE  = 旧接口口径，上半天算到用餐结束、下半天从用餐开始（需用餐段表可见）
+  G_USE_MEAL     CONSTANT BOOLEAN := FALSE;
+
+  -- 私有：员工是否存在于人员主数据视图
+  -- 测试环境命中率极低（已定案跨环境差异），不能因此把整批 SHIFT_CUT 判 FAILED。
+  FUNCTION f_emp_exists(p_emp IN VARCHAR2) RETURN BOOLEAN IS
+    v_id VARCHAR2(100);
+  BEGIN
+    SELECT TO_CHAR(MAX(personid)) INTO v_id
+      FROM vp_employeev42 WHERE personnum = p_emp;
+    RETURN v_id IS NOT NULL;
+  EXCEPTION
+    WHEN OTHERS THEN RETURN TRUE;
+  END f_emp_exists;
+
+  -- 私有：当前有效班次号（SHIFTCODEID 数值文本）；查不到返回 NULL
+  FUNCTION f_cur_shift(p_emp IN VARCHAR2, p_date IN DATE) RETURN VARCHAR2 IS
+    v_ret VARCHAR2(200);
+  BEGIN
+    EXECUTE IMMEDIATE
+      'SELECT TO_CHAR(MAX(sa.shiftcodeid)) FROM shiftassignmnt sa ' ||
+      ' WHERE sa.employeeid = (SELECT personid FROM vp_employeev42 WHERE personnum = :1) ' ||
+      '   AND TRUNC(sa.shiftstartdate) = TRUNC(:2) ' ||
+      '   AND sa.deletedsw = 0 AND sa.shifttypeid = 1'
+      INTO v_ret USING p_emp, p_date;
+    RETURN v_ret;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN RETURN NULL;
+    WHEN OTHERS THEN RETURN 'ERR:' || SQLCODE;
+  END f_cur_shift;
+
+  -- 私有：班次真实起止（跨零点：end <= start 视为次日）
+  PROCEDURE pr_shift_span(p_emp   IN  VARCHAR2,
+                          p_date  IN  DATE,
+                          p_shift IN  VARCHAR2,
+                          p_lo    OUT DATE,
+                          p_hi    OUT DATE,
+                          p_err   OUT VARCHAR2) IS
+  BEGIN
+    p_err := NULL;
+    EXECUTE IMMEDIATE
+      'SELECT MIN(sa.shiftstartdate), MAX(sa.shiftenddate) FROM shiftassignmnt sa ' ||
+      ' WHERE sa.employeeid = (SELECT personid FROM vp_employeev42 WHERE personnum = :1) ' ||
+      '   AND TRUNC(sa.shiftstartdate) = TRUNC(:2) ' ||
+      '   AND TO_CHAR(sa.shiftcodeid) = :3 ' ||
+      '   AND sa.deletedsw = 0 AND sa.shifttypeid = 1'
+      INTO p_lo, p_hi USING p_emp, p_date, p_shift;
+    IF p_hi IS NOT NULL AND p_lo IS NOT NULL AND p_hi <= p_lo THEN
+      p_hi := p_hi + 1;
+    END IF;
+  EXCEPTION
+    WHEN OTHERS THEN
+      p_lo := NULL; p_hi := NULL;
+      p_err := SQLCODE || ':' || SUBSTR(SQLERRM, 1, 150);
+  END pr_shift_span;
+
+  -- 私有：固定用餐段（仅 G_USE_MEAL=TRUE 用；表不可见时返回 NULL 由调用方兜底）
+  PROCEDURE pr_meal_span(p_emp   IN  VARCHAR2,
+                         p_date  IN  DATE,
+                         p_shift IN  VARCHAR2,
+                         p_m1    OUT DATE,
+                         p_m2    OUT DATE) IS
+    v_fix NUMBER;
+    v_amt NUMBER;
+  BEGIN
+    p_m1 := NULL; p_m2 := NULL;
+    EXECUTE IMMEDIATE
+      'SELECT MIN(t6.fix_meal_start), MIN(t6.amount) FROM shiftassignmnt t1 ' ||
+      '  JOIN shiftsegment t2     ON t1.shiftcodeid = t2.shiftcodeid ' ||
+      '  JOIN workrule t3         ON t2.workruleid = t3.workruleid ' ||
+      '  JOIN workruledeductmm t5 ON t3.effworkruleid = t5.effworkruleid ' ||
+      '  JOIN deductrule t6       ON t5.deductruleid = t6.deductruleid AND t6.type = ''F'' ' ||
+      ' WHERE t1.employeeid = (SELECT personid FROM vp_employeev42 WHERE personnum = :1) ' ||
+      '   AND TRUNC(t1.shiftstartdate) = TRUNC(:2) ' ||
+      '   AND TO_CHAR(t1.shiftcodeid) = :3 ' ||
+      '   AND t1.deletedsw = 0 AND t1.shifttypeid = 1'
+      INTO v_fix, v_amt USING p_emp, p_date, p_shift;
+    IF v_fix IS NOT NULL THEN
+      p_m1 := TRUNC(p_date) + v_fix / 86400;
+      p_m2 := p_m1 + NVL(v_amt, 0) / 86400;
+    END IF;
+  EXCEPTION
+    WHEN OTHERS THEN
+      p_m1 := NULL; p_m2 := NULL;
+  END pr_meal_span;
+
+  -- 私有：处理记录日志（同外层事务，由外层统一提交）
+  PROCEDURE pr_log2(p_detail IN NUMBER, p_status IN VARCHAR2, p_batch IN VARCHAR2,
+                    p_retry  IN NUMBER, p_err IN VARCHAR2, p_resp IN VARCHAR2 DEFAULT NULL) IS
+  BEGIN
+    INSERT INTO LEAVE_PROCESS_LOG
+      (LOG_ID, DETAIL_ID, STEP_CODE, STATUS, BATCH_ID, EXEC_TIME,
+       RETRY_COUNT, ERROR_MESSAGE, API_RESPONSE)
+    VALUES
+      (SEQ_LEAVE_PROCESS_LOG.NEXTVAL, p_detail, 'M6_CUT', p_status, p_batch, SYSDATE,
+       NVL(p_retry, 0), SUBSTR(p_err, 1, 4000), SUBSTR(p_resp, 1, 4000));
+  END pr_log2;
+
+  -- --------------------------------------------------------------------------
+  -- S17
+  -- --------------------------------------------------------------------------
+  FUNCTION sp_prepare_cut(p_batch_id IN VARCHAR2) RETURN VARCHAR2 IS
+    -- KNI DB Step 以 SELECT ... FROM DUAL 调用（与 pkg_leave_batch.f_run 同构），
+    -- 查询内做 DML 必须声明自治事务，否则 ORA-14551。
+    PRAGMA AUTONOMOUS_TRANSACTION;
+    CURSOR c_cut IS
+      SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE, d.SHIFT_BEFORE,
+             d.RETRY_COUNT, d.ACTION_ORDER
+        FROM LEAVE_DAILY_DETAIL d
+       WHERE d.BATCH_ID = p_batch_id
+         AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
+         AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
+         AND NVL(d.EXCEPTION_FLAG, 'N') = 'N'
+       ORDER BY d.EMPLOYEE_NO, d.LEAVE_DATE, d.ACTION_ORDER, d.DETAIL_ID;
+    TYPE t_cut IS TABLE OF c_cut%ROWTYPE;
+    v_rows t_cut;
+
+    TYPE t_seg IS TABLE OF DATE;
+    v_fr  t_seg := t_seg();     -- 请假原始区间：起
+    v_to  t_seg := t_seg();     -- 请假原始区间：止
+    v_ms  t_seg := t_seg();     -- 合并后：起
+    v_me  t_seg := t_seg();     -- 合并后：止
+    v_as  t_seg := t_seg();     -- 裁到班次内：起
+    v_ae  t_seg := t_seg();     -- 裁到班次内：止
+
+    v_cur   VARCHAR2(200);
+    v_lo    DATE;
+    v_hi    DATE;
+    v_err   VARCHAR2(400);
+    v_cs    DATE;
+    v_ce    DATE;
+    v_have  BOOLEAN;
+    v_start VARCHAR2(5);
+    v_hours NUMBER;
+    v_after VARCHAR2(200);
+    v_basis VARCHAR2(4000);
+    v_full  BOOLEAN;
+    v_m1    DATE;
+    v_m2    DATE;
+    v_ok_auto NUMBER := 0;
+    v_ok_full NUMBER := 0;
+    v_manual  NUMBER := 0;
+    v_skip    NUMBER := 0;
+    v_hold    NUMBER := 0;
+    v_wait    NUMBER := 0;   -- 74号：进等待重算队列条数
+  BEGIN
+    OPEN c_cut;
+    FETCH c_cut BULK COLLECT INTO v_rows;
+    CLOSE c_cut;
+
+    IF NVL(v_rows.COUNT, 0) = 0 THEN
+      RETURN 'M6V2-PREP:no-row';
+    END IF;
+
+    FOR i IN 1 .. v_rows.COUNT LOOP
+      DECLARE
+        r c_cut%ROWTYPE := v_rows(i);
+        -- PL/SQL 集合方法（v_as.COUNT）和 SQLERRM 都不能直接出现在静态 SQL 里，
+        -- 否则 ORA-00904（V_AS.COUNT / SQLERRM: invalid identifier）。先落到变量再用。
+        v_nseg NUMBER;
+        v_emsg VARCHAR2(400);
+      BEGIN
+        v_fr.DELETE; v_to.DELETE; v_ms.DELETE; v_me.DELETE;
+        v_as.DELETE; v_ae.DELETE;
+        v_have := FALSE;
+        v_nseg := 0;
+        v_emsg := NULL;
+
+        -- ---------- 需求4-①：人员主数据缺失 -> 保守跳过，不改状态 ----------
+        IF NOT f_emp_exists(r.EMPLOYEE_NO) THEN
+          v_skip := v_skip + 1;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
+                  'NOT_VERIFIABLE:员工不在vp_employeev42,保守跳过(跨环境人员差异)',
+                  'emp=' || r.EMPLOYEE_NO);
+          CONTINUE;
+        END IF;
+
+        -- ---------- 需求4-②：核验当前有效班次 ----------
+        v_cur := f_cur_shift(r.EMPLOYEE_NO, r.LEAVE_DATE);
+
+        IF v_cur IS NULL THEN
+          -- 74号：90天前历史明细不直接转人工，进「等待重算」队列，
+          --   由 sp_recalc_wait 在后续批次检测到排班补上后自动重挂重算。
+          -- 🔒 安全边界：
+          --   ① 仅 LEAVE_DATE < SYSDATE-90（近期数据仍按需求4转人工）
+          --   ② SHIFT_BEFORE 为空（无历史班次快照；有快照的=人工改过班，仍转人工）
+          --   ③ 人员主数据存在（f_emp_exists 已在上方通过）
+          IF TRUNC(r.LEAVE_DATE) < TRUNC(SYSDATE) - 90
+             AND r.SHIFT_BEFORE IS NULL THEN
+            v_wait := v_wait + 1;
+            UPDATE LEAVE_DAILY_DETAIL
+               SET SHIFT_AFTER = 'WAIT_RECALC:无排班待补',
+                   EXCEPTION_FLAG = 'N',
+                   EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                     '90天前历史数据当天无班次且无原班快照,进入等待重算,排班补上后自动重下发(74号)', 1, 4000),
+                   STATUS = 'WAIT_RECALC',
+                   M3_TARGET_TIME = NULL,
+                   UPDATED_TIME = SYSDATE
+             WHERE DETAIL_ID = r.DETAIL_ID;
+            pr_log2(r.DETAIL_ID, 'WAIT_RECALC', p_batch_id, r.RETRY_COUNT,
+                    '90天前无排班无快照,进等待重算队列', 'emp=' || r.EMPLOYEE_NO || ' dt=' || TO_CHAR(r.LEAVE_DATE, 'YYYY-MM-DD'));
+            CONTINUE;
+          END IF;
+
+          -- 90天内 或 有原班快照但当前查不到：维持需求4转人工，不用历史快照覆盖。
+          v_manual := v_manual + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET SHIFT_AFTER = 'MANUAL:当天无有效班次',
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   '员工存在但当天查不到有效班次,原班次疑被人工/其他流程改动,不得用历史班次覆盖,转人工(需求4)', 1, 4000),
+                 STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  '当天无有效班次,转人工', 'emp=' || r.EMPLOYEE_NO || ' before=' || r.SHIFT_BEFORE);
+          CONTINUE;
+        END IF;
+
+        IF v_cur LIKE 'ERR:%' THEN
+          v_manual := v_manual + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET SHIFT_AFTER = 'MANUAL:排班查询失败',
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   'M6执行前排班查询失败(' || SUBSTR(v_cur, 5) || '),转人工(需求4)', 1, 4000),
+                 STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  '执行前排班查询失败,转人工', v_cur);
+          CONTINUE;
+        END IF;
+
+        IF r.SHIFT_BEFORE IS NULL OR TRIM(r.SHIFT_BEFORE) = '' THEN
+          v_manual := v_manual + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET SHIFT_AFTER = 'MANUAL:缺SHIFT_BEFORE',
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   '缺少处理前班次快照(SHIFT_BEFORE),无法执行前核验,转人工(需求4)', 1, 4000),
+                 STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  '缺SHIFT_BEFORE,转人工', 'current=' || v_cur);
+          CONTINUE;
+        END IF;
+
+        IF TRIM(v_cur) <> TRIM(r.SHIFT_BEFORE) THEN
+          v_manual := v_manual + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET SHIFT_AFTER = 'MANUAL:班次已变',
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   '当前班次(' || TRIM(v_cur) || ')与处理前快照(' || TRIM(r.SHIFT_BEFORE) ||
+                   ')不符,疑似人工/其他流程改班,不得用历史班次覆盖,转人工(需求4)', 1, 4000),
+                 STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  '班次核验不符,转人工',
+                  'current=' || v_cur || ' before=' || r.SHIFT_BEFORE);
+          CONTINUE;
+        END IF;
+
+        -- ---------- 需求1：读班次真实起止 ----------
+        pr_shift_span(r.EMPLOYEE_NO, r.LEAVE_DATE, TRIM(r.SHIFT_BEFORE), v_lo, v_hi, v_err);
+        IF v_err IS NOT NULL OR v_lo IS NULL OR v_hi IS NULL THEN
+          v_manual := v_manual + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET SHIFT_AFTER = 'MANUAL:班次时刻不可得',
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   '无法读取原班次真实起止时刻,不按默认时段切割,转人工(需求1/4)', 1, 4000),
+                 STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  '班次时段不可得,转人工', NVL(v_err, 'span is null'));
+          CONTINUE;
+        END IF;
+
+        -- ---------- 需求3：同人同日全部有效请假并集 ----------
+        -- 需求2 修正：本批【已被取消】的原写入明细不是"有效请假"，必须排除。
+        --   取消单只生成 CANCEL_PAYCODE + RESTORE_SHIFT，原 WRITE_PAYCODE 明细的
+        --   STATUS 仍是 SUCCESS（M3 删的是 Kronos 付码，不改本地状态），
+        --   不排除就会把已取消的请假再次算进并集 -> 重切出来还是错的。
+        SELECT t.s, t.e BULK COLLECT INTO v_fr, v_to
+          FROM (SELECT d.ACT_START s, d.ACT_END e
+                  FROM LEAVE_DAILY_DETAIL d
+                 WHERE d.EMPLOYEE_NO = r.EMPLOYEE_NO
+                   AND TRUNC(d.LEAVE_DATE) = TRUNC(r.LEAVE_DATE)
+                   AND d.TASK_TYPE   = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
+                   AND d.STATUS IN (PKG_LEAVE_CONST.C_STATUS_SUCCESS,
+                                    PKG_LEAVE_CONST.C_STATUS_PROCESSING)
+                   AND NVL(d.EXCEPTION_FLAG, 'N') = 'N'
+                   AND d.ACT_START IS NOT NULL
+                   AND d.ACT_END   IS NOT NULL
+                   AND d.ACT_END   > d.ACT_START
+                   AND NOT EXISTS (
+                         SELECT 1 FROM LEAVE_DAILY_DETAIL c
+                          WHERE c.BATCH_ID = p_batch_id
+                            AND c.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                            AND c.REF_DETAIL_ID = d.DETAIL_ID)
+                 ORDER BY d.ACT_START, d.ACT_END) t;
+
+        IF NVL(v_fr.COUNT, 0) = 0 THEN
+          v_manual := v_manual + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET SHIFT_AFTER = 'MANUAL:无有效请假时段',
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   '同人同日查不到有效请假时段(ACT_START/ACT_END),无法计算切割区间,转人工(需求1)', 1, 4000),
+                 STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  '无有效请假时段,转人工', 'emp=' || r.EMPLOYEE_NO);
+          CONTINUE;
+        END IF;
+
+        -- ---------- 合并重叠区间 ----------
+        FOR j IN 1 .. v_fr.COUNT LOOP
+          IF NOT v_have THEN
+            v_cs := v_fr(j); v_ce := v_to(j); v_have := TRUE;
+          ELSIF v_fr(j) <= v_ce THEN
+            IF v_to(j) > v_ce THEN v_ce := v_to(j); END IF;
+          ELSE
+            v_ms.EXTEND; v_ms(v_ms.COUNT) := v_cs;
+            v_me.EXTEND; v_me(v_me.COUNT) := v_ce;
+            v_cs := v_fr(j); v_ce := v_to(j);
+          END IF;
+        END LOOP;
+        IF v_have THEN
+          v_ms.EXTEND; v_ms(v_ms.COUNT) := v_cs;
+          v_me.EXTEND; v_me(v_me.COUNT) := v_ce;
+        END IF;
+
+        -- ---------- 裁到班次区间，丢弃无交集/过短 ----------
+        FOR j IN 1 .. NVL(v_ms.COUNT, 0) LOOP
+          v_cs := GREATEST(v_ms(j), v_lo);
+          v_ce := LEAST(v_me(j), v_hi);
+          IF v_ce > v_cs AND (v_ce - v_cs) * 1440 >= C_MIN_SEG_MIN THEN
+            v_as.EXTEND; v_as(v_as.COUNT) := v_cs;
+            v_ae.EXTEND; v_ae(v_ae.COUNT) := v_ce;
+          END IF;
+        END LOOP;
+
+        IF NVL(v_as.COUNT, 0) = 0 THEN
+          v_manual := v_manual + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET SHIFT_AFTER = 'MANUAL:请假与班次无交集',
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   '请假时段与当天班次无交集,数据不一致,转人工核对(需求1)', 1, 4000),
+                 STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  '请假与班次无交集,转人工',
+                  'shift=' || TO_CHAR(v_lo, 'HH24:MI') || '-' || TO_CHAR(v_hi, 'HH24:MI'));
+          CONTINUE;
+        END IF;
+
+        IF v_as.COUNT > 1 THEN
+          -- 同日多笔不连续请假：KNI 一行只能表达一个隐藏段 -> 转人工
+          v_manual := v_manual + 1;
+          v_nseg := v_as.COUNT;          -- 集合方法先落变量，静态 SQL 里不能写 v_as.COUNT
+          UPDATE LEAVE_DAILY_DETAIL
+             SET SHIFT_AFTER = 'MANUAL:多段请假(' || v_nseg || ')',
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   '同日' || v_nseg || '笔不连续请假,KNI单行只能表达一个隐藏段,转人工(需求1/3)', 1, 4000),
+                 STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  '多段请假,转人工', 'segs=' || v_as.COUNT);
+          CONTINUE;
+        END IF;
+
+        -- ---------- 单段：算 StartTime + HideHours ----------
+        v_start := TO_CHAR(v_as(1), 'HH24:MI');
+        v_hours := ROUND((v_ae(1) - v_as(1)) * 24, 2);
+        v_full  := (v_as(1) <= v_lo AND v_ae(1) >= v_hi);
+
+        -- 可选：按旧接口口径扩到用餐边界（G_USE_MEAL=TRUE 才生效）
+        IF G_USE_MEAL THEN
+          pr_meal_span(r.EMPLOYEE_NO, r.LEAVE_DATE, TRIM(r.SHIFT_BEFORE), v_m1, v_m2);
+          IF v_m1 IS NULL THEN
+            v_m1 := TRUNC(r.LEAVE_DATE) + 12 / 24;   -- 兜底 12:00-14:00
+            v_m2 := v_m1 + 2 / 24;
+          END IF;
+          IF v_as(1) <= v_lo AND v_ae(1) < v_hi AND v_ae(1) <= v_m2 THEN
+            v_start := TO_CHAR(v_lo, 'HH24:MI');           -- 上半天：隐藏到用餐结束
+            v_hours := ROUND((v_m2 - v_lo) * 24, 2);
+          ELSIF v_as(1) > v_lo AND v_ae(1) >= v_hi AND v_as(1) >= v_m1 THEN
+            v_start := TO_CHAR(v_m1, 'HH24:MI');           -- 下半天：用餐开始到班次结束
+            v_hours := ROUND((v_hi - v_m1) * 24, 2);
+          END IF;
+        END IF;
+
+        v_after := 'HIDE:' || v_start || ':' || TRIM(TO_CHAR(v_hours, '990.99'));
+        v_basis := 'M6V2;班次=' || TRIM(r.SHIFT_BEFORE) ||
+                   ' 区间=' || TO_CHAR(v_lo, 'HH24:MI') || '-' || TO_CHAR(v_hi, 'HH24:MI') ||
+                   ' 请假=' || TO_CHAR(v_as(1), 'HH24:MI') || '-' || TO_CHAR(v_ae(1), 'HH24:MI');
+
+        IF G_HIDE_ENABLED THEN
+          -- 阶段B：真下发隐藏段
+          v_ok_auto := v_ok_auto + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET SHIFT_AFTER = v_after,
+                 CALC_BASIS  = SUBSTR(v_basis || ' 结论=隐藏段=' || v_after, 1, 4000),
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
+                  '隐藏段参数已算出,待KNI下发', v_after);
+        ELSE
+          IF v_full THEN
+            -- 阶段A：全日请假走现有删整班链路（行为与第一版一致）
+            v_ok_full := v_ok_full + 1;
+            UPDATE LEAVE_DAILY_DETAIL
+               SET SHIFT_AFTER = 'FULL_CUT',
+                   CALC_BASIS  = SUBSTR(v_basis || ' 结论=全日切除(阶段A)', 1, 4000),
+                   UPDATED_TIME = SYSDATE
+             WHERE DETAIL_ID = r.DETAIL_ID;
+          ELSE
+            -- 阶段A：部分请假只算参数，写 HOLD 挂起（不改状态、不判失败）
+            v_hold := v_hold + 1;
+            UPDATE LEAVE_DAILY_DETAIL
+               SET SHIFT_AFTER = 'HOLD:' || v_after,
+                   CALC_BASIS  = SUBSTR(v_basis || ' 结论=部分切割待启用 ' || v_after, 1, 4000),
+                   UPDATED_TIME = SYSDATE
+             WHERE DETAIL_ID = r.DETAIL_ID;
+            pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
+                    '部分切割待启用(G_HIDE_ENABLED=FALSE),参数已算出未下发', v_after);
+          END IF;
+        END IF;
+
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_manual := v_manual + 1;
+          v_emsg := SUBSTR(SQLERRM, 1, 200);   -- SQLERRM 不能出现在静态 SQL 里
+          BEGIN
+            UPDATE LEAVE_DAILY_DETAIL
+               SET SHIFT_AFTER = 'MANUAL:异常',
+                   EXCEPTION_FLAG = 'Y',
+                   EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                     'M6准备阶段异常:' || v_emsg || ',转人工', 1, 4000),
+                   STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                   UPDATED_TIME = SYSDATE
+             WHERE DETAIL_ID = r.DETAIL_ID;
+          EXCEPTION WHEN OTHERS THEN NULL;
+          END;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id,
+                  0, 'M6准备阶段异常', v_emsg);
+      END;
+    END LOOP;
+
+    COMMIT;
+    RETURN 'M6V2-PREP:auto=' || v_ok_auto || ' full=' || v_ok_full ||
+           ' hold=' || v_hold || ' manual=' || v_manual || ' skip=' || v_skip ||
+           ' wait=' || v_wait;
+  EXCEPTION
+    WHEN OTHERS THEN
+      ROLLBACK;
+      RETURN 'M6V2-PREP:ERR:' || SUBSTR(SQLERRM, 1, 300);
+  END sp_prepare_cut;
+
+  -- --------------------------------------------------------------------------
+  -- S19：写后核验
+  -- --------------------------------------------------------------------------
+  FUNCTION sp_after_kni_cut_v2(p_batch_id IN VARCHAR2) RETURN VARCHAR2 IS
+    PRAGMA AUTONOMOUS_TRANSACTION;
+    CURSOR c_ck IS
+      SELECT DETAIL_ID, EMPLOYEE_NO, LEAVE_DATE, SHIFT_BEFORE, SHIFT_AFTER, RETRY_COUNT
+        FROM LEAVE_DAILY_DETAIL
+       WHERE BATCH_ID = p_batch_id
+         AND TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
+         AND STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
+         AND NVL(EXCEPTION_FLAG, 'N') = 'N'
+       ORDER BY EMPLOYEE_NO, LEAVE_DATE, ACTION_ORDER, DETAIL_ID;
+    TYPE t_ck IS TABLE OF c_ck%ROWTYPE;
+    v_rows t_ck;
+
+    v_cur     VARCHAR2(200);
+    v_ok      NUMBER := 0;
+    v_ng      NUMBER := 0;
+    v_null_af NUMBER := 0;
+    v_hold    NUMBER := 0;
+    v_hide    NUMBER := 0;
+  BEGIN
+    OPEN c_ck;
+    FETCH c_ck BULK COLLECT INTO v_rows;
+    CLOSE c_ck;
+
+    IF NVL(v_rows.COUNT, 0) = 0 THEN
+      RETURN 'M6V2-AFTER:no-row';
+    END IF;
+
+    FOR i IN 1 .. v_rows.COUNT LOOP
+      DECLARE
+        r c_ck%ROWTYPE := v_rows(i);
+      BEGIN
+        v_cur := f_cur_shift(r.EMPLOYEE_NO, r.LEAVE_DATE);
+
+        IF r.SHIFT_AFTER IS NULL OR TRIM(r.SHIFT_AFTER) = '' THEN
+          v_null_af := v_null_af + 1;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
+                  'SHIFT_AFTER为空,S17未执行,保持PROCESSING待处理', 'current=' || v_cur);
+          CONTINUE;
+        END IF;
+
+        IF TRIM(r.SHIFT_AFTER) LIKE 'HOLD%' THEN
+          v_hold := v_hold + 1;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
+                  '部分切割待启用,保持PROCESSING等G_HIDE_ENABLED=TRUE', r.SHIFT_AFTER);
+          CONTINUE;
+        END IF;
+
+        IF TRIM(r.SHIFT_AFTER) LIKE 'HIDE:%' THEN
+          -- 隐藏段模式：班次本身不变（不删不缩），Kronos 侧只多了 pay code edit。
+          -- 本地没有可靠的装好判据（要查 pay code 表，字段口径未定），
+          -- 这里按"KNI 已走到本步且明细仍 PROCESSING"视为已下发，实质核对交 M7 补偿。
+          v_hide := v_hide + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
+                  '隐藏段已下发(KNI步骤已执行),实质核对交M7', r.SHIFT_AFTER);
+          CONTINUE;
+        END IF;
+
+        IF TRIM(r.SHIFT_AFTER) = 'FULL_CUT' OR TRIM(r.SHIFT_AFTER) LIKE 'MANUAL%' THEN
+          IF v_cur IS NULL OR TRIM(v_cur) <> TRIM(NVL(r.SHIFT_BEFORE, '~')) THEN
+            UPDATE LEAVE_DAILY_DETAIL
+               SET STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
+                   UPDATED_TIME = SYSDATE
+             WHERE DETAIL_ID = r.DETAIL_ID;
+            pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
+                    '整段切除已核验(原班次已不在有效排班)',
+                    'before=' || r.SHIFT_BEFORE || ' current=' || NVL(v_cur, 'NULL'));
+            v_ok := v_ok + 1;
+          ELSE
+            UPDATE LEAVE_DAILY_DETAIL
+               SET STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY,
+                   RETRY_COUNT = NVL(RETRY_COUNT, 0) + 1,
+                   UPDATED_TIME = SYSDATE
+             WHERE DETAIL_ID = r.DETAIL_ID;
+            pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_RETRY, p_batch_id, r.RETRY_COUNT,
+                    '整段切除未生效:原班次仍存在', 'current=' || v_cur);
+            v_ng := v_ng + 1;
+          END IF;
+        ELSE
+          v_null_af := v_null_af + 1;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
+                  'SHIFT_AFTER格式未识别,保持PROCESSING', r.SHIFT_AFTER);
+        END IF;
+
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_ng := v_ng + 1;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id,
+                  0, '写后核验异常', SQLERRM);
+      END;
+    END LOOP;
+
+    BEGIN
+      pkg_leave_parse.refresh_doc_status;
+    EXCEPTION
+      WHEN OTHERS THEN NULL;
+    END;
+
+    COMMIT;
+    RETURN 'M6V2-AFTER:ok=' || v_ok || ' hide=' || v_hide || ' ng=' || v_ng ||
+           ' hold=' || v_hold || ' noshift=' || v_null_af;
+  EXCEPTION
+    WHEN OTHERS THEN
+      ROLLBACK;
+      RETURN 'M6V2-AFTER:ERR:' || SUBSTR(SQLERRM, 1, 300);
+  END sp_after_kni_cut_v2;
+
+  -- --------------------------------------------------------------------------
+  -- sp_recalc_after_restore：需求2 —— M4 整班还原后的"重新计算"
+  -- --------------------------------------------------------------------------
+  -- 场景：某员工某天有两笔请假 A(08:00-12:00) 与 B(14:00-18:00)，都已 SUCCESS 并切割。
+  --   现在取消 A。M4 把原班次整个加回来 -> B 的切割效果被一并抹掉（14:00-18:00 又变上班）。
+  -- 本过程在 M4 还原完成后运行：
+  --   ① 查当天【剩余有效请假】（排除本批已被取消的原明细）
+  --   ② 有剩余 -> 生成一条 SHIFT_CUT 明细（PENDING），S16 认领后由 S17 用同一套
+  --      并集/差集逻辑重算，S18/S18b 重新下发
+  --   ③ 无剩余 -> 整班还原就是正确答案，不动
+  -- 只写明细表；不调 API、不改 Kronos。
+  -- --------------------------------------------------------------------------
+  FUNCTION sp_recalc_after_restore(p_batch_id IN VARCHAR2) RETURN VARCHAR2 IS
+    -- KNI 的 DB Step 用 SELECT ... FROM DUAL 调函数，函数内做 DML/COMMIT
+    -- 必须自治事务，否则 ORA-14551；也与 S11 外层事务解耦（S11 由 sp_after_kni_restore 收口）
+    PRAGMA AUTONOMOUS_TRANSACTION;
+    CURSOR c_rest IS
+      SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE, d.DOC_NO, d.DOC_VERSION,
+             d.KRONOS_PAYCODE, d.SHIFT_BEFORE
+        FROM LEAVE_DAILY_DETAIL d
+       WHERE d.BATCH_ID = p_batch_id
+         AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_RESTORE_SHIFT
+         AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+       ORDER BY d.EMPLOYEE_NO, d.LEAVE_DATE, d.DETAIL_ID;
+    TYPE t_rest IS TABLE OF c_rest%ROWTYPE;
+    v_rows t_rest;
+    v_gen  NUMBER := 0;   -- 生成的 SHIFT_CUT 明细数
+    v_none NUMBER := 0;   -- 无剩余请假，整班还原即正确
+    v_has  NUMBER := 0;   -- 本批已有同人同日的切割明细，跳过
+    v_bad  NUMBER := 0;   -- 异常
+  BEGIN
+    OPEN c_rest;
+    FETCH c_rest BULK COLLECT INTO v_rows;
+    CLOSE c_rest;
+
+    FOR i IN 1 .. NVL(v_rows.COUNT, 0) LOOP
+      DECLARE
+        r    c_rest%ROWTYPE := v_rows(i);
+        v_n  NUMBER;
+        v_s  DATE;
+        v_e  DATE;
+        v_ex NUMBER;
+      BEGIN
+        -- 当天剩余有效请假：SUCCESS 的写入明细，且不在本批"已取消"之列
+        SELECT COUNT(*), MIN(d.ACT_START), MAX(d.ACT_END)
+          INTO v_n, v_s, v_e
+          FROM LEAVE_DAILY_DETAIL d
+         WHERE d.EMPLOYEE_NO = r.EMPLOYEE_NO
+           AND TRUNC(d.LEAVE_DATE) = TRUNC(r.LEAVE_DATE)
+           AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
+           AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+           AND NVL(d.EXCEPTION_FLAG, 'N') = 'N'
+           AND d.ACT_START IS NOT NULL
+           AND d.ACT_END   IS NOT NULL
+           AND d.ACT_END   > d.ACT_START
+           AND NOT EXISTS (
+                 SELECT 1 FROM LEAVE_DAILY_DETAIL c
+                  WHERE c.BATCH_ID = p_batch_id
+                    AND c.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                    AND c.REF_DETAIL_ID = d.DETAIL_ID);
+
+        IF NVL(v_n, 0) = 0 THEN
+          v_none := v_none + 1;
+          CONTINUE;
+        END IF;
+
+        -- 防重复生成（两种来源都要挡）：
+        --   ① 本批该人该日有【新增写入】明细 -> S15(sp_mark_result) 会逐条派生 SHIFT_CUT，
+        --      S17 处理时按"当天全部有效请假"重算，覆盖范围已经完整，这里不再插
+        --   ② 本批该人该日已有 SHIFT_CUT 明细（含 S15 已派生 / 前面循环已生成）
+        SELECT COUNT(*) INTO v_ex
+          FROM LEAVE_DAILY_DETAIL w
+         WHERE w.BATCH_ID = p_batch_id
+           AND w.EMPLOYEE_NO = r.EMPLOYEE_NO
+           AND TRUNC(w.LEAVE_DATE) = TRUNC(r.LEAVE_DATE)
+           AND NVL(w.EXCEPTION_FLAG, 'N') = 'N'
+           AND ( w.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
+              OR w.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT );
+        IF v_ex > 0 THEN
+          v_has := v_has + 1;
+          CONTINUE;
+        END IF;
+
+        INSERT INTO LEAVE_DAILY_DETAIL
+            (DETAIL_ID, BATCH_ID, DOC_NO, DOC_VERSION, EMPLOYEE_NO, LEAVE_DATE,
+             TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE, REF_DETAIL_ID,
+             ACT_START, ACT_END, CALC_BASIS, SHIFT_BEFORE, STATUS)
+        VALUES
+            (SEQ_LEAVE_DAILY_DETAIL.NEXTVAL, p_batch_id, r.DOC_NO, r.DOC_VERSION,
+             r.EMPLOYEE_NO, r.LEAVE_DATE,
+             PKG_LEAVE_CONST.C_TASK_SHIFT_CUT, 9, r.KRONOS_PAYCODE, r.DETAIL_ID,
+             v_s, v_e,
+             SUBSTR('{"derive":"M4还原后按剩余有效请假重算切割(需求2)",' ||
+                    '"restore_detail":' || r.DETAIL_ID ||
+                    ',"remain_cnt":' || v_n || '}', 1, 4000),
+             r.SHIFT_BEFORE, PKG_LEAVE_CONST.C_STATUS_PENDING);
+
+        v_gen := v_gen + 1;
+        pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, 0,
+                '还原后仍有' || v_n || '笔有效请假,已生成重算切割明细交S16',
+                'shift=' || NVL(r.SHIFT_BEFORE, 'NULL') ||
+                ' remain=' || NVL(v_n, 0));
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_bad := v_bad + 1;
+          BEGIN
+            pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, 0,
+                    '重算切割明细生成失败(不影响已完成的整班还原)', SUBSTR(SQLERRM, 1, 300));
+          EXCEPTION WHEN OTHERS THEN NULL;
+          END;
+      END;
+    END LOOP;
+
+    COMMIT;
+    RETURN 'M6V2-RECALC:gen=' || v_gen || ' fullrestore=' || v_none ||
+           ' exists=' || v_has || ' err=' || v_bad;
+  EXCEPTION
+    WHEN OTHERS THEN
+      ROLLBACK;
+      RETURN 'M6V2-RECALC:ERR:' || SUBSTR(SQLERRM, 1, 300);
+  END sp_recalc_after_restore;
+
+  -- --------------------------------------------------------------------------
+  -- 74号新增：sp_recalc_wait —— 无排班历史明细的跨批补偿重挂
+  -- 由 S02 建批后调用（见 74.3）。扫全库 WAIT_RECALC 明细，当前已能查到
+  -- 有效班次的重挂到新批 + 状态回 PENDING，交本轮 S16/S17 按当前班次重算。
+  -- 🔒 全程只写明细表和日志，不碰 Kronos；幂等（重挂后状态变 PENDING 不再命中）。
+  -- --------------------------------------------------------------------------
+  PROCEDURE sp_recalc_wait(p_batch_id IN VARCHAR2) IS
+    PRAGMA AUTONOMOUS_TRANSACTION;   -- KNI DB Step 内做 DML 必须自治，否则 ORA-14551
+    v_cnt       NUMBER := 0;
+    v_skip      NUMBER := 0;
+    v_cur       VARCHAR2(200);
+    v_isrunning NUMBER := 0;
+  BEGIN
+    -- 防御：目标批必须是当前 RUNNING 批，避免挂到不存在/DONE 批造成二次悬空
+    SELECT COUNT(*) INTO v_isrunning
+      FROM LEAVE_BATCH
+     WHERE BATCH_ID = p_batch_id AND BATCH_STATUS = 'RUNNING';
+    IF v_isrunning = 0 THEN
+      RETURN;
+    END IF;
+
+    FOR r IN (
+      SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE, d.BATCH_ID AS OLD_BATCH,
+             d.RETRY_COUNT, d.EXCEPTION_REASON
+        FROM LEAVE_DAILY_DETAIL d
+       WHERE d.STATUS = 'WAIT_RECALC'
+         AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
+         AND NVL(d.EXCEPTION_FLAG, 'N') = 'N'
+         AND TRUNC(d.LEAVE_DATE) < TRUNC(SYSDATE) - 90
+       ORDER BY d.LEAVE_DATE, d.DETAIL_ID
+    ) LOOP
+      BEGIN
+        -- 人员主数据缺失 → 环境差异，继续等（不转人工、不重挂）
+        IF NOT f_emp_exists(r.EMPLOYEE_NO) THEN
+          v_skip := v_skip + 1;
+          CONTINUE;
+        END IF;
+
+        -- 重新校验当前排班：仍无班次 / 查询报错 → 继续等
+        v_cur := f_cur_shift(r.EMPLOYEE_NO, r.LEAVE_DATE);
+        IF v_cur IS NULL OR v_cur LIKE 'ERR:%' THEN
+          v_skip := v_skip + 1;
+          CONTINUE;
+        END IF;
+
+        -- 排班已补：重挂到当前批 + 回 PENDING + 清等待标记
+        -- SHIFT_AFTER 留空，由 S17 按当前班次重新算出 HIDE/FULL_CUT
+        UPDATE LEAVE_DAILY_DETAIL
+           SET BATCH_ID = p_batch_id,
+               STATUS = PKG_LEAVE_CONST.C_STATUS_PENDING,
+               SHIFT_AFTER = NULL,
+               EXCEPTION_REASON = SUBSTR(NVL(r.EXCEPTION_REASON || ';', '') ||
+                 '排班已补(' || v_cur || '),重挂批次' || p_batch_id || '待重算(74号)', 1, 4000),
+               UPDATED_TIME = SYSDATE
+         WHERE DETAIL_ID = r.DETAIL_ID;
+        pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PENDING, p_batch_id, r.RETRY_COUNT,
+                'WAIT_RECALC:排班已补,重挂待重算',
+                'shift=' || v_cur || ' from=' || r.OLD_BATCH);
+        v_cnt := v_cnt + 1;
+      EXCEPTION
+        WHEN OTHERS THEN
+          pr_log2(r.DETAIL_ID, 'WAIT_RECALC', p_batch_id, r.RETRY_COUNT,
+                  '等待重算重挂异常:' || SUBSTR(SQLERRM, 1, 200));
+      END;
+    END LOOP;
+
+    COMMIT;
+    DBMS_OUTPUT.PUT_LINE('sp_recalc_wait 批次' || p_batch_id ||
+                         ' 重挂=' || v_cnt || ' 继续等待=' || v_skip);
+  EXCEPTION
+    WHEN OTHERS THEN
+      ROLLBACK;
+      RAISE;
+  END sp_recalc_wait;
+
+END pkg_shift_cut_v2;
+/
