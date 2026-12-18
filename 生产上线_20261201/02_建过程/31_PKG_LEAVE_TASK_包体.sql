@@ -1223,8 +1223,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     v_new_cnt NUMBER := 0;
     v_new_max NUMBER := 0;
     v_all_cnt NUMBER := 0;
-    v_all_max NUMBER := 0;
-    v_all_sum NUMBER := 0;   -- 承载付码去重后总量(各 WFCTOTALID 的 MAX 之和)
+    v_all_max  NUMBER := 0;
+    v_all_sum  NUMBER := 0;   -- 承载付码去重后总量(各 WFCTOTALID 的 MAX 之和)
+    v_schd_cnt NUMBER := 0;   -- 2026-12-18: 远期日期 VP_PAYCODEEDITSCHD 排班付码兜底计数
+    v_schd_max NUMBER := 0;
+    v_schd_sum NUMBER := 0;
   BEGIN
     p_ok        := FALSE;
     p_can_retry := FALSE;
@@ -1316,12 +1319,47 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                   ';ALL_MAX_SEC=' || v_all_max ||
                   ';ALL_SUM_SEC=' || v_all_sum || ';EXPECT_SEC=' || v_expect;
       IF v_all_cnt = 0 THEN
-        -- 2026-11-18:无基线且查不到承载付码,最常见是首次写入后 XML API
-        -- 异步落库未进 vp_totals(界面 Timecards 可见但视图滞后)。标可重试,
-        -- 交 sp_after_kni_write 等待后重核;等待后仍为 0 才按原逻辑判 RETRY。
-        -- 生产首次写入(无历史基线)走的就是本分支,漏标会让轮询完全失效。
-        p_can_retry := TRUE;
-        p_reason := '降级核对(无基线):Kronos 中无承载付码 "' || v_vpay || '" 记录';
+        -- 2026-12-18 修复: 跨考勤周期/远期未来日期的 SchedulePayCodeEdit 会落入排班表
+        -- (VP_PAYCODEEDITSCHD) 但暂未汇总进 VP_TOTALS。先兜底查排班付码视图，避免误判
+        -- RETRY 导致下轮重复写入。
+        BEGIN
+          SELECT COUNT(*),
+                 NVL(MAX(s.PCETIMEINSECONDS), 0),
+                 NVL(SUM(s.PCETIMEINSECONDS), 0)
+            INTO v_schd_cnt, v_schd_max, v_schd_sum
+            FROM vp_paycodeeditschd s
+           WHERE s.PERSONNUM = p_employee_no
+             AND s.SHIFTSTARTDATE >= TRUNC(p_leave_date)
+             AND s.SHIFTSTARTDATE <  TRUNC(p_leave_date) + 1
+             AND s.PAYCODENAME IN (p_paycode, v_vpay);
+        EXCEPTION
+          WHEN OTHERS THEN
+            v_schd_cnt := 0;
+        END;
+
+        IF v_schd_cnt > 0 THEN
+          p_verify := 'SCHED_FALLBACK(VP_PAYCODEEDITSCHD);PAY=' || NVL(p_paycode, 'NULL') ||
+                      ';SCHD_CNT=' || v_schd_cnt ||
+                      ';SCHD_MAX_SEC=' || v_schd_max ||
+                      ';SCHD_SUM_SEC=' || v_schd_sum ||
+                      ';EXPECT_SEC=' || v_expect;
+          IF v_schd_sum - 60 > v_expect THEN
+            p_reason := '排班付码兜底核对总量超额:当前合计 ' || ROUND(v_schd_sum / 3600, 2) ||
+                        'h,期望 ' || ROUND(v_expect / 3600, 2) || 'h,疑似重复或历史残留';
+          ELSIF v_schd_max + 60 >= v_expect THEN
+            p_ok     := TRUE;
+            p_reason := '排班付码兜底核对通过(VP_PAYCODEEDITSCHD):实测 ' ||
+                        ROUND(v_schd_max / 3600, 2) || 'h,期望 ' ||
+                        ROUND(v_expect / 3600, 2) || 'h';
+          ELSE
+            p_reason := '排班付码兜底核对时长不足:实测 ' || ROUND(v_schd_max / 3600, 2) ||
+                        'h,期望 ' || ROUND(v_expect / 3600, 2) || 'h';
+          END IF;
+        ELSE
+          -- 2026-11-18:无基线且 VP_TOTALS 与排班付码视图均查不到,标可重试等待后重核
+          p_can_retry := TRUE;
+          p_reason := '降级核对(无基线):Kronos 中无承载付码 "' || v_vpay || '" 记录';
+        END IF;
       ELSIF v_all_sum - 60 > v_expect THEN
         -- 总量已超出期望:即使单次时长够,也不判成功(可能已有多余记录)
         p_reason := '降级核对总量超额:当前合计 ' || ROUND(v_all_sum / 3600, 2) ||
