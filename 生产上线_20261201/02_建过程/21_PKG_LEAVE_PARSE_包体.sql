@@ -1496,41 +1496,71 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
   -- --------------------------------------------------------------------------
   PROCEDURE refresh_doc_status(p_batch_id IN VARCHAR2 DEFAULT NULL) IS
   BEGIN
-    -- 2026-12-17 修复: 传入 p_batch_id 时仅聚合本批涉及的单据(DOC_NO, DOC_VERSION)
-    MERGE INTO LEAVE_DOC_STATUS s
-    USING (SELECT d1.DOC_NO, d1.DOC_VERSION,
-                  MAX(d1.EMPLOYEE_NO) AS EMPLOYEE_NO,
-                  COUNT(*) AS TOTAL_CNT,
-                  SUM(CASE WHEN d1.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
-                           THEN 1 ELSE 0 END) AS SUCCESS_CNT
-             FROM LEAVE_DAILY_DETAIL d1
-            WHERE p_batch_id IS NULL
-               OR EXISTS (SELECT 1
-                            FROM LEAVE_DAILY_DETAIL db
-                           WHERE db.BATCH_ID    = p_batch_id
-                             AND db.DOC_NO      = d1.DOC_NO
-                             AND db.DOC_VERSION = d1.DOC_VERSION)
-            GROUP BY d1.DOC_NO, d1.DOC_VERSION) d
-    ON (s.DOC_NO = d.DOC_NO AND s.DOC_VERSION = d.DOC_VERSION)
-    WHEN MATCHED THEN
-      UPDATE SET
-        s.EMPLOYEE_NO  = d.EMPLOYEE_NO,
-        s.TOTAL_CNT    = d.TOTAL_CNT,
-        s.SUCCESS_CNT  = d.SUCCESS_CNT,
-        s.DOC_STATUS   = CASE
-                           WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'  -- 需求7:全部成功才完成
-                           WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
-                           ELSE 'PROCESSING'
-                         END,
-        s.UPDATED_TIME = SYSDATE
-    WHEN NOT MATCHED THEN
-      INSERT (DOC_NO, DOC_VERSION, EMPLOYEE_NO, TOTAL_CNT, SUCCESS_CNT, DOC_STATUS)
-      VALUES (d.DOC_NO, d.DOC_VERSION, d.EMPLOYEE_NO, d.TOTAL_CNT, d.SUCCESS_CNT,
-              CASE
-                WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'
-                WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
-                ELSE 'PROCESSING'
-              END);
+    -- 2026-12-18 性能优化: 拆分为 IF/ELSE 两条独立 MERGE，消除 `p_batch_id IS NULL OR EXISTS`
+    -- 导致的 Oracle 全表扫描 + 逐行回表退化，确保传 p_batch_id 时稳定走 BATCH_ID + IDX_DETAIL_DOC 索引。
+    IF p_batch_id IS NULL THEN
+      MERGE INTO LEAVE_DOC_STATUS s
+      USING (SELECT d1.DOC_NO, d1.DOC_VERSION,
+                    MAX(d1.EMPLOYEE_NO) AS EMPLOYEE_NO,
+                    COUNT(*) AS TOTAL_CNT,
+                    SUM(CASE WHEN d1.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                             THEN 1 ELSE 0 END) AS SUCCESS_CNT
+               FROM LEAVE_DAILY_DETAIL d1
+              GROUP BY d1.DOC_NO, d1.DOC_VERSION) d
+      ON (s.DOC_NO = d.DOC_NO AND s.DOC_VERSION = d.DOC_VERSION)
+      WHEN MATCHED THEN
+        UPDATE SET
+          s.EMPLOYEE_NO  = d.EMPLOYEE_NO,
+          s.TOTAL_CNT    = d.TOTAL_CNT,
+          s.SUCCESS_CNT  = d.SUCCESS_CNT,
+          s.DOC_STATUS   = CASE
+                             WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'  -- 需求7:全部成功才完成
+                             WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
+                             ELSE 'PROCESSING'
+                           END,
+          s.UPDATED_TIME = SYSDATE
+      WHEN NOT MATCHED THEN
+        INSERT (DOC_NO, DOC_VERSION, EMPLOYEE_NO, TOTAL_CNT, SUCCESS_CNT, DOC_STATUS)
+        VALUES (d.DOC_NO, d.DOC_VERSION, d.EMPLOYEE_NO, d.TOTAL_CNT, d.SUCCESS_CNT,
+                CASE
+                  WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'
+                  WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
+                  ELSE 'PROCESSING'
+                END);
+    ELSE
+      MERGE INTO LEAVE_DOC_STATUS s
+      USING (SELECT d1.DOC_NO, d1.DOC_VERSION,
+                    MAX(d1.EMPLOYEE_NO) AS EMPLOYEE_NO,
+                    COUNT(*) AS TOTAL_CNT,
+                    SUM(CASE WHEN d1.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                             THEN 1 ELSE 0 END) AS SUCCESS_CNT
+               FROM LEAVE_DAILY_DETAIL d1
+              WHERE (d1.DOC_NO, d1.DOC_VERSION) IN (
+                      SELECT DISTINCT db.DOC_NO, db.DOC_VERSION
+                        FROM LEAVE_DAILY_DETAIL db
+                       WHERE db.BATCH_ID = p_batch_id)
+              GROUP BY d1.DOC_NO, d1.DOC_VERSION) d
+      ON (s.DOC_NO = d.DOC_NO AND s.DOC_VERSION = d.DOC_VERSION)
+      WHEN MATCHED THEN
+        UPDATE SET
+          s.EMPLOYEE_NO  = d.EMPLOYEE_NO,
+          s.TOTAL_CNT    = d.TOTAL_CNT,
+          s.SUCCESS_CNT  = d.SUCCESS_CNT,
+          s.DOC_STATUS   = CASE
+                             WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'  -- 需求7:全部成功才完成
+                             WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
+                             ELSE 'PROCESSING'
+                           END,
+          s.UPDATED_TIME = SYSDATE
+      WHEN NOT MATCHED THEN
+        INSERT (DOC_NO, DOC_VERSION, EMPLOYEE_NO, TOTAL_CNT, SUCCESS_CNT, DOC_STATUS)
+        VALUES (d.DOC_NO, d.DOC_VERSION, d.EMPLOYEE_NO, d.TOTAL_CNT, d.SUCCESS_CNT,
+                CASE
+                  WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'
+                  WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
+                  ELSE 'PROCESSING'
+                END);
+    END IF;
   EXCEPTION
     WHEN OTHERS THEN
       -- 状态刷新失败向上抛由调用方登记日志(日志 FK 必须挂在真实明细上,

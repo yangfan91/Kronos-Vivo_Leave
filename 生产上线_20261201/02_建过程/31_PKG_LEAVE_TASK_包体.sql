@@ -1142,7 +1142,38 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
              v_d.BATCH_ID, v_retry, p_err_msg, p_kronos_record_id, p_api_response);
     END IF;
 
-    pkg_leave_parse.refresh_doc_status(v_d.BATCH_ID);   -- 需求7:按本批增量刷新单据状态
+    -- 2026-12-18 性能优化: 仅按当前明细所属单据 (DOC_NO, DOC_VERSION) 精准刷新 LEAVE_DOC_STATUS，
+    -- 走 IDX_DETAIL_DOC 索引(毫秒级)，避免循环内每行触发整批万行聚合 MERGE。
+    MERGE INTO LEAVE_DOC_STATUS s
+    USING (SELECT d1.DOC_NO, d1.DOC_VERSION,
+                  MAX(d1.EMPLOYEE_NO) AS EMPLOYEE_NO,
+                  COUNT(*) AS TOTAL_CNT,
+                  SUM(CASE WHEN d1.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                           THEN 1 ELSE 0 END) AS SUCCESS_CNT
+             FROM LEAVE_DAILY_DETAIL d1
+            WHERE d1.DOC_NO      = v_d.DOC_NO
+              AND d1.DOC_VERSION = v_d.DOC_VERSION
+            GROUP BY d1.DOC_NO, d1.DOC_VERSION) d
+    ON (s.DOC_NO = d.DOC_NO AND s.DOC_VERSION = d.DOC_VERSION)
+    WHEN MATCHED THEN
+      UPDATE SET
+        s.EMPLOYEE_NO  = d.EMPLOYEE_NO,
+        s.TOTAL_CNT    = d.TOTAL_CNT,
+        s.SUCCESS_CNT  = d.SUCCESS_CNT,
+        s.DOC_STATUS   = CASE
+                           WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'
+                           WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
+                           ELSE 'PROCESSING'
+                         END,
+        s.UPDATED_TIME = SYSDATE
+    WHEN NOT MATCHED THEN
+      INSERT (DOC_NO, DOC_VERSION, EMPLOYEE_NO, TOTAL_CNT, SUCCESS_CNT, DOC_STATUS)
+      VALUES (d.DOC_NO, d.DOC_VERSION, d.EMPLOYEE_NO, d.TOTAL_CNT, d.SUCCESS_CNT,
+              CASE
+                WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'
+                WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
+                ELSE 'PROCESSING'
+              END);
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
