@@ -325,9 +325,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
                    AND d.ACT_END   > d.ACT_START
                    AND NOT EXISTS (
                          SELECT 1 FROM LEAVE_DAILY_DETAIL c
-                          WHERE c.BATCH_ID = p_batch_id
+                          WHERE c.REF_DETAIL_ID = d.DETAIL_ID
                             AND c.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
-                            AND c.REF_DETAIL_ID = d.DETAIL_ID)
+                            AND NVL(c.EXCEPTION_FLAG, 'N') = 'N'
+                            AND (c.BATCH_ID = p_batch_id
+                                 OR c.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS))
                  ORDER BY d.ACT_START, d.ACT_END) t;
 
         IF NVL(v_fr.COUNT, 0) = 0 THEN
@@ -665,9 +667,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
            AND d.ACT_END   > d.ACT_START
            AND NOT EXISTS (
                  SELECT 1 FROM LEAVE_DAILY_DETAIL c
-                  WHERE c.BATCH_ID = p_batch_id
+                  WHERE c.REF_DETAIL_ID = d.DETAIL_ID
                     AND c.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
-                    AND c.REF_DETAIL_ID = d.DETAIL_ID);
+                    AND NVL(c.EXCEPTION_FLAG, 'N') = 'N'
+                    AND (c.BATCH_ID = p_batch_id
+                         OR c.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS));
 
         IF NVL(v_n, 0) = 0 THEN
           v_none := v_none + 1;
