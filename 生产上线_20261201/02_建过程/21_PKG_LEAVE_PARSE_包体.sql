@@ -463,6 +463,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
              -- 不算冲突(否则新增侧永远转人工);不同单据号之间的冲突仍按需求3.8拦截
              AND NOT (dd.DOC_NO = p_tmp.DOC_NO
                       AND dd.DOC_VERSION < p_tmp.DOC_VERSION)
+             -- 排除已被 CANCEL_PAYCODE 成功撤销的历史写入明细(取消后再请假不算冲突)
+             AND NOT EXISTS (
+                   SELECT 1 FROM LEAVE_DAILY_DETAIL cc
+                    WHERE cc.REF_DETAIL_ID  = dd.DETAIL_ID
+                      AND cc.TASK_TYPE      = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                      AND cc.STATUS         = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                      AND cc.EXCEPTION_FLAG = 'N'
+                 )
              AND NOT (dd.ACT_END < v_act_start OR dd.ACT_START > v_act_end);
           IF v_conflict > 0 THEN
             pr_insert_exception(p_batch_id, p_tmp, v_day,
@@ -590,6 +598,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
            AND dd.EXCEPTION_FLAG = 'N'
            AND dd.ACT_START IS NOT NULL
            AND NOT (dd.DOC_NO = p_tmp.DOC_NO AND dd.DOC_VERSION < p_tmp.DOC_VERSION)
+           -- 排除已被 CANCEL_PAYCODE 成功撤销的历史写入明细(取消后再请假不算冲突)
+           AND NOT EXISTS (
+                 SELECT 1 FROM LEAVE_DAILY_DETAIL cc
+                  WHERE cc.REF_DETAIL_ID  = dd.DETAIL_ID
+                    AND cc.TASK_TYPE      = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                    AND cc.STATUS         = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                    AND cc.EXCEPTION_FLAG = 'N'
+               )
            AND NOT (dd.ACT_END < v_act_start OR dd.ACT_START > v_act_end);
         IF v_conflict > 0 THEN
           pr_insert_exception(p_batch_id, p_tmp, v_day,
@@ -904,6 +920,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
            -- 不算冲突(否则新增侧永远转人工);不同单据号之间的冲突仍按需求3.8拦截
            AND NOT (dd.DOC_NO = p_tmp.DOC_NO
                     AND dd.DOC_VERSION < p_tmp.DOC_VERSION)
+           -- 排除已被 CANCEL_PAYCODE 成功撤销的历史写入明细(取消后再请假不算冲突)
+           AND NOT EXISTS (
+                 SELECT 1 FROM LEAVE_DAILY_DETAIL cc
+                  WHERE cc.REF_DETAIL_ID  = dd.DETAIL_ID
+                    AND cc.TASK_TYPE      = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                    AND cc.STATUS         = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                    AND cc.EXCEPTION_FLAG = 'N'
+               )
            AND NOT (dd.ACT_END < v_act_start OR dd.ACT_START > v_act_end);
         IF v_conflict > 0 THEN
           pr_insert_exception(p_batch_id, p_tmp, v_day,
