@@ -131,8 +131,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     v_meal_start  NUMBER;
     v_deduction   NUMBER;
     -- 2026-11-19:班次边界来源标记。正常取 SHIFTASSIGNMNT.deletedsw=0;
-    -- 查不到时回退本单上一版本 SHIFT_CUT 的切割前快照,便于事后区分口径。
+    -- 查不到或当天班次仍处于未还原切割态时,回退未切割原班快照,便于事后区分口径。
     v_shift_src   VARCHAR2(40) := 'SHIFTASSIGNMNT';
+    v_cut_active  NUMBER := 0;
+    v_snap_basis  VARCHAR2(4000);
+    v_snap_sc     VARCHAR2(64);
+    v_snap_s      VARCHAR2(30);
+    v_snap_e      VARCHAR2(30);
 
     PROCEDURE pr_set_basis(p_message IN VARCHAR2 DEFAULT NULL) IS
     BEGIN
@@ -154,6 +159,62 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       END IF;
     END pr_set_basis;
   BEGIN
+    -- 2026-12-18 修复(同日修改单「先请半天再改全天/另一半天」及跨批同日二笔半天假):
+    --   S05 解析早于 IF3 班次还原,若当天已有未还原的 SHIFT_CUT,
+    --   此时 SHIFTASSIGNMNT 里是已切割的残班(如 14:00-18:00),直接读会算错新假起止时段。
+    --   先从原 WRITE_PAYCODE 的 CALC_BASIS 快照还原完整未切割班次(shift_code_id/shift_start/shift_end)。
+    SELECT COUNT(*) INTO v_cut_active
+      FROM LEAVE_DAILY_DETAIL sc
+     WHERE sc.EMPLOYEE_NO = p_employee_no
+       AND TRUNC(sc.LEAVE_DATE) = TRUNC(p_leave_date)
+       AND sc.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
+       AND sc.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+       AND NVL(sc.EXCEPTION_FLAG, 'N') = 'N'
+       AND NOT EXISTS (
+             SELECT 1 FROM LEAVE_DAILY_DETAIL rs
+              WHERE rs.EMPLOYEE_NO = sc.EMPLOYEE_NO
+                AND TRUNC(rs.LEAVE_DATE) = TRUNC(sc.LEAVE_DATE)
+                AND rs.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_RESTORE_SHIFT
+                AND rs.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                AND NVL(rs.EXCEPTION_FLAG, 'N') = 'N'
+                AND rs.DETAIL_ID > sc.DETAIL_ID
+           );
+
+    IF v_cut_active > 0 THEN
+      BEGIN
+        SELECT x.CALC_BASIS INTO v_snap_basis
+          FROM (SELECT d.CALC_BASIS
+                  FROM LEAVE_DAILY_DETAIL d
+                 WHERE d.EMPLOYEE_NO = p_employee_no
+                   AND TRUNC(d.LEAVE_DATE) = TRUNC(p_leave_date)
+                   AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
+                   AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                   AND NVL(d.EXCEPTION_FLAG, 'N') = 'N'
+                   AND d.CALC_BASIS LIKE '%"shift_start":"%'
+                   AND d.CALC_BASIS LIKE '%"shift_end":"%'
+                 ORDER BY CASE WHEN d.CALC_BASIS LIKE '%"shift_src":"SHIFTASSIGNMNT"%' THEN 0 ELSE 1 END,
+                          d.DETAIL_ID DESC) x
+         WHERE ROWNUM = 1;
+
+        v_snap_sc := REGEXP_SUBSTR(v_snap_basis, '"shift_code_id":([0-9]+)', 1, 1, NULL, 1);
+        v_snap_s  := REGEXP_SUBSTR(v_snap_basis, '"shift_start":"([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})"', 1, 1, NULL, 1);
+        v_snap_e  := REGEXP_SUBSTR(v_snap_basis, '"shift_end":"([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})"', 1, 1, NULL, 1);
+
+        IF v_snap_sc IS NOT NULL AND v_snap_s IS NOT NULL AND v_snap_e IS NOT NULL THEN
+          p_ctx.shift_code_id := TO_NUMBER(v_snap_sc);
+          p_ctx.shift_start   := TO_DATE(v_snap_s, 'YYYY-MM-DD HH24:MI:SS');
+          p_ctx.shift_end     := TO_DATE(v_snap_e, 'YYYY-MM-DD HH24:MI:SS');
+          v_shift_src         := 'UNCUT_SHIFT_SNAPSHOT';
+        END IF;
+      EXCEPTION
+        WHEN OTHERS THEN
+          p_ctx.shift_code_id := NULL;
+          p_ctx.shift_start   := NULL;
+          p_ctx.shift_end     := NULL;
+      END;
+    END IF;
+
+    IF p_ctx.shift_start IS NULL THEN
     BEGIN
       SELECT shiftcodeid, shiftstartdate, shiftenddate
         INTO p_ctx.shift_code_id, p_ctx.shift_start, p_ctx.shift_end
@@ -208,6 +269,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
           RETURN;
         END IF;
     END;
+    END IF;
 
     IF p_ctx.shift_end < p_ctx.shift_start
        AND TRUNC(p_ctx.shift_end) = TRUNC(p_ctx.shift_start) THEN
