@@ -107,11 +107,11 @@ C02：
 
 | 方案 | 做法 | 评价 |
 |---|---|---|
-| **① 推荐** | C01、C02 的 `:load` 都 **Disabled**，只做 TBL→STG；在 IF1 里 C02 之后加一个 DB Step：`BEGIN pkg_leave_cfg_sync.sp_sync_from_tbl('N'); END;`（可命名为 `VIVO_Leave_C03_CfgSync`，或并进 S02 之前） | 同步点唯一、可观测、失败能拦停 |
+| **① 推荐** | C01、C02 的 `:load` 都 **Disabled**，只做 TBL→STG；在 IF1 里 C02 之后加一个 DB Step：`SELECT pkg_leave_cfg_sync.f_sync_from_tbl('N') AS R FROM DUAL`（命名为 `VIVO_Leave_C03_CfgSync`，避免 WIM 剥离 `BEGIN...END;` 末尾分号报 ORA-06550） | 同步点唯一、可观测、失败能拦停 |
 | ② 折中 | C01 `:load` Disabled，C02 `:load` Enabled（Postprocess） | 行数够就行；但同步失败只体现在 C02 报错 |
 | ③ 不推荐 | 两个 `:load` 都 Enabled | C01 必报 -20001，看起来像配置错了 |
 
-> **已定案采用 ①**：IF1 实际是 `C01 → C02 → C03(DB步 sp_sync_from_tbl('N')) → S01 → S02 → S03`，C01/C02 的 `:load` 均 Disabled。
+> **已定案采用 ①**：IF1 实际是 `C01 → C02 → C03(DB步 SELECT pkg_leave_cfg_sync.f_sync_from_tbl('N') AS R FROM DUAL) → S01 → S02 → S03`，C01/C02 的 `:load` 均 Disabled。
 
 ---
 
