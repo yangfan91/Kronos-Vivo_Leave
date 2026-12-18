@@ -366,6 +366,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
   -- ==========================================================================
   PROCEDURE sp_requeue_retry(p_new_batch_id IN VARCHAR2) IS
     v_cnt       NUMBER := 0;
+    v_pend      NUMBER := 0;
     v_manual    NUMBER := 0;
     v_new_retry NUMBER;
     v_is_running NUMBER := 0;
@@ -450,9 +451,36 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
       v_cnt := v_cnt + 1;
     END LOOP;
 
+    -- ------------------------------------------------------------------------
+    -- ③ 2026-12-18 新增：遗留正常 PENDING（EXCEPTION_FLAG='N'）自动跨批结转
+    --    背景：若上一批正常待办超过 sp_claim 单批限流（或批次异常中断），
+    --    遗留在已收口批次中的 PENDING 正常明细若不重挂会永久漏发。
+    --    结转不增加 RETRY_COUNT（本身并非失败重试），状态保持 PENDING。
+    -- ------------------------------------------------------------------------
+    FOR r IN (
+      SELECT d.DETAIL_ID, d.RETRY_COUNT, d.BATCH_ID
+        FROM LEAVE_DAILY_DETAIL d
+       WHERE d.STATUS = PKG_LEAVE_CONST.C_STATUS_PENDING
+         AND d.EXCEPTION_FLAG = 'N'
+         AND (d.BATCH_ID IS NULL OR d.BATCH_ID <> p_new_batch_id)
+         AND d.TASK_TYPE IN ('WRITE_PAYCODE', 'CANCEL_PAYCODE',
+                             'RESTORE_SHIFT', 'SHIFT_CUT', 'DELETE_CUT_SHIFT')
+       ORDER BY d.DETAIL_ID
+    ) LOOP
+      pr_log(r.DETAIL_ID, C_STEP_M7, 'REQUEUE', p_new_batch_id, NVL(r.RETRY_COUNT, 0),
+             'PENDING跨批结转:原批次=' || NVL(r.BATCH_ID, '(空)') ||
+             ' → 新批次=' || p_new_batch_id || ',交本轮各Step正常领取',
+             NULL, NVL(r.BATCH_ID, '(空)'));
+      UPDATE LEAVE_DAILY_DETAIL
+         SET BATCH_ID = p_new_batch_id,
+             UPDATED_TIME = SYSDATE
+       WHERE DETAIL_ID = r.DETAIL_ID;
+      v_pend := v_pend + 1;
+    END LOOP;
+
     COMMIT;
     DBMS_OUTPUT.PUT_LINE('sp_requeue_retry 批次 ' || p_new_batch_id ||
-                         ' REQUEUE=' || v_cnt || ' MANUAL=' || v_manual);
+                         ' REQUEUE=' || v_cnt || ' PENDING=' || v_pend || ' MANUAL=' || v_manual);
   EXCEPTION
     WHEN OTHERS THEN
       ROLLBACK;

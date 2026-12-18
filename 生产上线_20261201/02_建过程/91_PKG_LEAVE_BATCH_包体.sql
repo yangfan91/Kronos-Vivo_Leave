@@ -315,7 +315,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
 
       -- ---------------- M5(写入付码) ----------------
       WHEN 'S12' THEN
-        pkg_leave_task.sp_claim('M5', v_batch);         -- 🔴 必须:采写前基线 + 需求6.2 校验 + 置 PROCESSING
+        pkg_leave_task.sp_claim('M5', v_batch, 1000);   -- 🔴 必须:采写前基线 + 需求6.2 校验 + 置 PROCESSING(2026-12-18 放宽单批上限至1000)
       WHEN 'S13' THEN
         pkg_leave_task.sp_write_paycode(v_batch);
       WHEN 'S15' THEN
@@ -323,7 +323,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
 
       -- ---------------- M6(班次切割) ----------------
       WHEN 'S16' THEN
-        pkg_leave_task.sp_claim('M6', v_batch);         -- 🔴 必须
+        pkg_leave_task.sp_claim('M6', v_batch, 1000);   -- 🔴 必须(2026-12-18 放宽单批上限至1000)
       WHEN 'S17' THEN
         -- 46 号改造：老 sp_cut_shift 调空壳 api_post_envelope（必失败，会把明细打 RETRY），已停用。
         -- 改由 pkg_shift_cut_v2.sp_prepare_cut 只做【执行前核验 + 同日多笔合并 + 算隐藏段参数】，
