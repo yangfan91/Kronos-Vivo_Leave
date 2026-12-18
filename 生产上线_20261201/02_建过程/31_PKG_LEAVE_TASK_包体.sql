@@ -261,12 +261,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
           '<ScheduleItems>' ||
             '<SchedulePayCodeEdit>' ||
               '<Employees>' ||
-                '<PersonIdentity PersonNumber="' || p_employee_no || '"/>' ||
+                '<PersonIdentity PersonNumber="' || DBMS_XMLGEN.CONVERT(p_employee_no) || '"/>' ||
               '</Employees>' ||
-              '<PayCodeName>' || p_paycode || '</PayCodeName>' ||
+              '<PayCodeName>' || DBMS_XMLGEN.CONVERT(p_paycode) || '</PayCodeName>' ||
               '<StartDate>' || TO_CHAR(p_leave_date, 'MM/DD/YYYY') || '</StartDate>' ||
-              '<DisplayTime>' || p_display_time || '</DisplayTime>' ||
-              '<AmountInTime>' || p_amount_time || '</AmountInTime>' ||
+              '<DisplayTime>' || DBMS_XMLGEN.CONVERT(p_display_time) || '</DisplayTime>' ||
+              '<AmountInTime>' || DBMS_XMLGEN.CONVERT(p_amount_time) || '</AmountInTime>' ||
             '</SchedulePayCodeEdit>' ||
           '</ScheduleItems>' ||
         '</Request>' ||
@@ -288,9 +288,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
           '<ScheduleItems>' ||
             '<SchedulePayCodeEdit>' ||
               '<Employees>' ||
-                '<PersonIdentity PersonNumber="' || p_employee_no || '"/>' ||
+                '<PersonIdentity PersonNumber="' || DBMS_XMLGEN.CONVERT(p_employee_no) || '"/>' ||
               '</Employees>' ||
-              '<PayCodeName>' || p_paycode || '</PayCodeName>' ||
+              '<PayCodeName>' || DBMS_XMLGEN.CONVERT(p_paycode) || '</PayCodeName>' ||
               '<DateSpan>' ||
                 '<StartDate>' || TO_CHAR(p_date_from, 'MM/DD/YYYY') || '</StartDate>' ||
                 '<EndDate>' || TO_CHAR(p_date_to, 'MM/DD/YYYY') || '</EndDate>' ||
@@ -312,13 +312,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     RETURN
       '<?xml version="1.0" encoding="UTF-8"?>' ||
       '<Kronos_WFC Version="8.1">' ||
-        '<Request Action="' || p_action || '">' ||
+        '<Request Action="' || DBMS_XMLGEN.CONVERT(p_action) || '">' ||
           '<ScheduleItems>' ||
             '<Shift>' ||
               '<Employees>' ||
-                '<PersonIdentity PersonNumber="' || p_employee_no || '"/>' ||
+                '<PersonIdentity PersonNumber="' || DBMS_XMLGEN.CONVERT(p_employee_no) || '"/>' ||
               '</Employees>' ||
-              '<ShiftCodeName>' || p_shift_code || '</ShiftCodeName>' ||
+              '<ShiftCodeName>' || DBMS_XMLGEN.CONVERT(p_shift_code) || '</ShiftCodeName>' ||
               '<StartDate>' || TO_CHAR(p_leave_date, 'MM/DD/YYYY') || '</StartDate>' ||
             '</Shift>' ||
           '</ScheduleItems>' ||
@@ -1142,7 +1142,38 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
              v_d.BATCH_ID, v_retry, p_err_msg, p_kronos_record_id, p_api_response);
     END IF;
 
-    pkg_leave_parse.refresh_doc_status;   -- 需求7:随时按明细汇总刷新单据状态
+    -- 2026-12-18 性能优化: 仅按当前明细所属单据 (DOC_NO, DOC_VERSION) 精准刷新 LEAVE_DOC_STATUS，
+    -- 走 IDX_DETAIL_DOC 索引(毫秒级)，避免循环内每行触发整批万行聚合 MERGE。
+    MERGE INTO LEAVE_DOC_STATUS s
+    USING (SELECT d1.DOC_NO, d1.DOC_VERSION,
+                  MAX(d1.EMPLOYEE_NO) AS EMPLOYEE_NO,
+                  COUNT(*) AS TOTAL_CNT,
+                  SUM(CASE WHEN d1.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                           THEN 1 ELSE 0 END) AS SUCCESS_CNT
+             FROM LEAVE_DAILY_DETAIL d1
+            WHERE d1.DOC_NO      = v_d.DOC_NO
+              AND d1.DOC_VERSION = v_d.DOC_VERSION
+            GROUP BY d1.DOC_NO, d1.DOC_VERSION) d
+    ON (s.DOC_NO = d.DOC_NO AND s.DOC_VERSION = d.DOC_VERSION)
+    WHEN MATCHED THEN
+      UPDATE SET
+        s.EMPLOYEE_NO  = d.EMPLOYEE_NO,
+        s.TOTAL_CNT    = d.TOTAL_CNT,
+        s.SUCCESS_CNT  = d.SUCCESS_CNT,
+        s.DOC_STATUS   = CASE
+                           WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'
+                           WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
+                           ELSE 'PROCESSING'
+                         END,
+        s.UPDATED_TIME = SYSDATE
+    WHEN NOT MATCHED THEN
+      INSERT (DOC_NO, DOC_VERSION, EMPLOYEE_NO, TOTAL_CNT, SUCCESS_CNT, DOC_STATUS)
+      VALUES (d.DOC_NO, d.DOC_VERSION, d.EMPLOYEE_NO, d.TOTAL_CNT, d.SUCCESS_CNT,
+              CASE
+                WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'
+                WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
+                ELSE 'PROCESSING'
+              END);
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
@@ -1192,8 +1223,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     v_new_cnt NUMBER := 0;
     v_new_max NUMBER := 0;
     v_all_cnt NUMBER := 0;
-    v_all_max NUMBER := 0;
-    v_all_sum NUMBER := 0;   -- 承载付码去重后总量(各 WFCTOTALID 的 MAX 之和)
+    v_all_max  NUMBER := 0;
+    v_all_sum  NUMBER := 0;   -- 承载付码去重后总量(各 WFCTOTALID 的 MAX 之和)
+    v_schd_cnt NUMBER := 0;   -- 2026-12-18: 远期日期 VP_PAYCODEEDITSCHD 排班付码兜底计数
+    v_schd_max NUMBER := 0;
+    v_schd_sum NUMBER := 0;
   BEGIN
     p_ok        := FALSE;
     p_can_retry := FALSE;
@@ -1285,12 +1319,47 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                   ';ALL_MAX_SEC=' || v_all_max ||
                   ';ALL_SUM_SEC=' || v_all_sum || ';EXPECT_SEC=' || v_expect;
       IF v_all_cnt = 0 THEN
-        -- 2026-11-18:无基线且查不到承载付码,最常见是首次写入后 XML API
-        -- 异步落库未进 vp_totals(界面 Timecards 可见但视图滞后)。标可重试,
-        -- 交 sp_after_kni_write 等待后重核;等待后仍为 0 才按原逻辑判 RETRY。
-        -- 生产首次写入(无历史基线)走的就是本分支,漏标会让轮询完全失效。
-        p_can_retry := TRUE;
-        p_reason := '降级核对(无基线):Kronos 中无承载付码 "' || v_vpay || '" 记录';
+        -- 2026-12-18 修复: 跨考勤周期/远期未来日期的 SchedulePayCodeEdit 会落入排班表
+        -- (VP_PAYCODEEDITSCHD) 但暂未汇总进 VP_TOTALS。先兜底查排班付码视图，避免误判
+        -- RETRY 导致下轮重复写入。
+        BEGIN
+          SELECT COUNT(*),
+                 NVL(MAX(s.PCETIMEINSECONDS), 0),
+                 NVL(SUM(s.PCETIMEINSECONDS), 0)
+            INTO v_schd_cnt, v_schd_max, v_schd_sum
+            FROM vp_paycodeeditschd s
+           WHERE s.PERSONNUM = p_employee_no
+             AND s.SHIFTSTARTDATE >= TRUNC(p_leave_date)
+             AND s.SHIFTSTARTDATE <  TRUNC(p_leave_date) + 1
+             AND s.PAYCODENAME IN (p_paycode, v_vpay);
+        EXCEPTION
+          WHEN OTHERS THEN
+            v_schd_cnt := 0;
+        END;
+
+        IF v_schd_cnt > 0 THEN
+          p_verify := 'SCHED_FALLBACK(VP_PAYCODEEDITSCHD);PAY=' || NVL(p_paycode, 'NULL') ||
+                      ';SCHD_CNT=' || v_schd_cnt ||
+                      ';SCHD_MAX_SEC=' || v_schd_max ||
+                      ';SCHD_SUM_SEC=' || v_schd_sum ||
+                      ';EXPECT_SEC=' || v_expect;
+          IF v_schd_sum - 60 > v_expect THEN
+            p_reason := '排班付码兜底核对总量超额:当前合计 ' || ROUND(v_schd_sum / 3600, 2) ||
+                        'h,期望 ' || ROUND(v_expect / 3600, 2) || 'h,疑似重复或历史残留';
+          ELSIF v_schd_max + 60 >= v_expect THEN
+            p_ok     := TRUE;
+            p_reason := '排班付码兜底核对通过(VP_PAYCODEEDITSCHD):实测 ' ||
+                        ROUND(v_schd_max / 3600, 2) || 'h,期望 ' ||
+                        ROUND(v_expect / 3600, 2) || 'h';
+          ELSE
+            p_reason := '排班付码兜底核对时长不足:实测 ' || ROUND(v_schd_max / 3600, 2) ||
+                        'h,期望 ' || ROUND(v_expect / 3600, 2) || 'h';
+          END IF;
+        ELSE
+          -- 2026-11-18:无基线且 VP_TOTALS 与排班付码视图均查不到,标可重试等待后重核
+          p_can_retry := TRUE;
+          p_reason := '降级核对(无基线):Kronos 中无承载付码 "' || v_vpay || '" 记录';
+        END IF;
       ELSIF v_all_sum - 60 > v_expect THEN
         -- 总量已超出期望:即使单次时长够,也不判成功(可能已有多余记录)
         p_reason := '降级核对总量超额:当前合计 ' || ROUND(v_all_sum / 3600, 2) ||
@@ -1417,7 +1486,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END LOOP;
     END IF;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
 
     DBMS_OUTPUT.PUT_LINE('sp_after_kni_write 批次 ' || p_batch_id ||
                          ': 核对 ' || v_round || ' 轮, 确认成功 ' || v_ok_cnt ||
@@ -1615,7 +1684,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
@@ -1817,7 +1886,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
 
     DBMS_OUTPUT.PUT_LINE('sp_delete_paycode 批次 ' || p_batch_id ||
                          ': 待处理 ' || NVL(v_targets.COUNT, 0) || ' 条');
@@ -1970,7 +2039,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END LOOP;
     END IF;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
 
     DBMS_OUTPUT.PUT_LINE('sp_after_kni_delete 批次 ' || p_batch_id ||
                          ': 核对 ' || v_round || ' 轮, 确认成功 ' || v_ok_cnt ||
@@ -2174,7 +2243,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
@@ -2234,7 +2303,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
 
     DBMS_OUTPUT.PUT_LINE('sp_after_kni_restore 批次 ' || p_batch_id ||
                          ': 确认成功 ' || v_ok_cnt || ' 条, 未确认 ' || v_fail_cnt || ' 条');
@@ -2356,7 +2425,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END;
     END LOOP;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
@@ -2412,7 +2481,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END LOOP;
     END IF;
 
-    pkg_leave_parse.refresh_doc_status;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
   EXCEPTION
     WHEN OTHERS THEN
       IF c_kni_cut%ISOPEN THEN

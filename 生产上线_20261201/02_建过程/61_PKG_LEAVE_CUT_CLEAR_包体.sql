@@ -95,9 +95,53 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
                   AND x.EMPLOYEE_NO = d.EMPLOYEE_NO
                   AND TRUNC(x.LEAVE_DATE) = TRUNC(d.LEAVE_DATE))
        ORDER BY d.EMPLOYEE_NO, d.LEAVE_DATE, d.DETAIL_ID;
-    v_gen NUMBER := 0;
-    v_err NUMBER := 0;
+    -- 2026-12-17 修复: S09D Fail-Closed 置 RETRY 并被 81 包重挂进本批的 DELETE_CUT_SHIFT，
+    -- 若不复位为 PROCESSING，S09C(查 STATUS='PROCESSING') 会漏取且上方 NOT EXISTS 会阻止重新派生。
+    CURSOR c_retry IS
+      SELECT x.DETAIL_ID, x.EMPLOYEE_NO, x.LEAVE_DATE, x.REF_DETAIL_ID
+        FROM LEAVE_DAILY_DETAIL x
+       WHERE x.BATCH_ID = p_batch_id
+         AND x.TASK_TYPE = C_TASK
+         AND x.STATUS = 'RETRY'
+         AND NVL(x.EXCEPTION_FLAG, 'N') = 'N'
+       ORDER BY x.DETAIL_ID;
+    v_gen     NUMBER := 0;
+    v_reclaim NUMBER := 0;
+    v_err     NUMBER := 0;
   BEGIN
+    -- 先复位本批已重挂的 RETRY 清空任务及对应 RESTORE_SHIFT，确保 S09C 能重新执行
+    FOR r2 IN c_retry LOOP
+      BEGIN
+        UPDATE LEAVE_DAILY_DETAIL
+           SET STATUS = 'PROCESSING',
+               UPDATED_TIME = SYSDATE
+         WHERE DETAIL_ID = r2.DETAIL_ID;
+
+        IF r2.REF_DETAIL_ID IS NOT NULL THEN
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = 'PROCESSING',
+                 SHIFT_AFTER = NULL,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r2.REF_DETAIL_ID
+             AND TASK_TYPE = 'RESTORE_SHIFT'
+             AND NVL(EXCEPTION_FLAG, 'N') = 'N';
+        END IF;
+
+        pr_log2(r2.DETAIL_ID, 'PROCESSING', p_batch_id,
+                '重试重挂:复位DELETE_CUT_SHIFT与关联RESTORE_SHIFT为PROCESSING',
+                'RECLAIM');
+        v_reclaim := v_reclaim + 1;
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_err := v_err + 1;
+          BEGIN
+            pr_log2(r2.DETAIL_ID, 'FAILED', p_batch_id,
+                    '重试复位清空任务失败:' || SUBSTR(SQLERRM, 1, 300), 'RECLAIM-ERR');
+          EXCEPTION WHEN OTHERS THEN NULL;
+          END;
+      END;
+    END LOOP;
+
     FOR r IN c LOOP
       BEGIN
         INSERT INTO LEAVE_DAILY_DETAIL
@@ -137,7 +181,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
       END;
     END LOOP;
     COMMIT;
-    RETURN 'CUTCLR-CLAIM:gen=' || v_gen || ' err=' || v_err;
+    RETURN 'CUTCLR-CLAIM:gen=' || v_gen || ' reclaim=' || v_reclaim || ' err=' || v_err;
   EXCEPTION
     WHEN OTHERS THEN
       ROLLBACK;
@@ -208,15 +252,24 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
             v_ng := v_ng + 1;
 
           ELSE
-            -- -1 查询失败：保守放行（与 M7 NOT_VERIFIABLE 同口径），留痕转人工复核
+            -- 2026-12-17 修复(Fail-Closed): 排班视图查询失败(-1)不得直接放行 S10,
+            -- 否则若未清干净会导致 S10 重复插班。本任务与对应 RESTORE_SHIFT 同步置 RETRY, 阻断本轮插班。
             UPDATE LEAVE_DAILY_DETAIL
-               SET STATUS = 'SUCCESS',
+               SET STATUS = 'RETRY',
+                   EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                     'S09D排班视图查询失败(-1),已阻断S10插班待重试', 1, 4000),
                    UPDATED_TIME = SYSDATE
              WHERE DETAIL_ID = r.DETAIL_ID;
-            pr_log2(r.DETAIL_ID, 'SUCCESS', p_batch_id,
-                    'NOT_VERIFIABLE:排班视图查询失败,按已下发收口,请人工复核',
+            UPDATE LEAVE_DAILY_DETAIL
+               SET STATUS = 'RETRY',
+                   UPDATED_TIME = SYSDATE
+             WHERE DETAIL_ID = r.REF_DETAIL_ID
+               AND TASK_TYPE = 'RESTORE_SHIFT'
+               AND STATUS = 'PROCESSING';
+            pr_log2(r.DETAIL_ID, 'RETRY', p_batch_id,
+                    'Fail-Closed:排班视图查询失败(-1),已阻断S10插班并置RETRY',
                     'ERR:SHIFTASSIGNMNT');
-            v_nv := v_nv + 1;
+            v_ng := v_ng + 1;
           END IF;
         END IF;
       EXCEPTION

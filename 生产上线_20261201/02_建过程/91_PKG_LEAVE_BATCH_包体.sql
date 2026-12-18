@@ -153,11 +153,19 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
       EXCEPTION
         WHEN e_dup THEN
           ROLLBACK;
+          -- 2026-12-17 修复: 撞唯一索引时先复查是否触发 UX_LEAVE_BATCH_ONE_RUN(已有 RUNNING 批),
+          -- 若已有 RUNNING 批直接返回 NULL, 严禁循环递增序号再建第二个 RUNNING 批
+          SELECT COUNT(*) INTO v_running
+            FROM LEAVE_BATCH
+           WHERE BATCH_STATUS = 'RUNNING';
+          IF v_running > 0 THEN
+            COMMIT;
+            RETURN NULL;
+          END IF;
           IF v_try >= 5 THEN
             RAISE_APPLICATION_ERROR(-20001,
               'f_new_batch 连续 5 次建批撞号,批次 ' || v_batch || ',请检查并发实例');
           END IF;
-          -- 撞号:循环重算序号
       END;
     END LOOP;
 
@@ -225,8 +233,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
     IF v_step = 'S02' THEN
       v_new := f_new_batch('R', 'KNI');
       IF v_new IS NULL THEN
-        COMMIT;
-        RETURN 'SKIP:running-exists';
+        -- 2026-12-17 修复: 已有 RUNNING 批时必须抛错阻断 IF1, 防止 KNI 继续执行 S03
+        -- 将新拉取的 BPM_LEAVE_STG 串批写入旧 RUNNING 批。(此时 v_batch 为 NULL,
+        -- pr_log_fail 不会改动已有 RUNNING 批的状态)
+        ROLLBACK;
+        RAISE_APPLICATION_ERROR(-20002,
+          'SKIP:running-exists - 已存在 RUNNING 批次, 已阻断本轮 S02/S03 防止串批');
       END IF;
       -- 56 号 RETRY 闭环：把历史 DONE/FAILED 批的悬空 RETRY 明细重挂到本批，
       -- 交由本轮 S06~S19 各 Step 重新领取执行。零 Process 改动、可随 38.3 回滚。
@@ -303,7 +315,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
 
       -- ---------------- M5(写入付码) ----------------
       WHEN 'S12' THEN
-        pkg_leave_task.sp_claim('M5', v_batch);         -- 🔴 必须:采写前基线 + 需求6.2 校验 + 置 PROCESSING
+        pkg_leave_task.sp_claim('M5', v_batch, 1000);   -- 🔴 必须:采写前基线 + 需求6.2 校验 + 置 PROCESSING(2026-12-18 放宽单批上限至1000)
       WHEN 'S13' THEN
         pkg_leave_task.sp_write_paycode(v_batch);
       WHEN 'S15' THEN
@@ -311,7 +323,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
 
       -- ---------------- M6(班次切割) ----------------
       WHEN 'S16' THEN
-        pkg_leave_task.sp_claim('M6', v_batch);         -- 🔴 必须
+        pkg_leave_task.sp_claim('M6', v_batch, 1000);   -- 🔴 必须(2026-12-18 放宽单批上限至1000)
       WHEN 'S17' THEN
         -- 46 号改造：老 sp_cut_shift 调空壳 api_post_envelope（必失败，会把明细打 RETRY），已停用。
         -- 改由 pkg_shift_cut_v2.sp_prepare_cut 只做【执行前核验 + 同日多笔合并 + 算隐藏段参数】，
@@ -352,4 +364,3 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
 
 END pkg_leave_batch;
 /
-SHOW ERRORS

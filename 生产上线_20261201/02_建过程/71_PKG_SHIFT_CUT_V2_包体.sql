@@ -7,12 +7,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
   --   FALSE = 阶段A：全日请假仍走"删整班"，部分请假只算参数写 HOLD 挂起（不改状态）
   --           —— KNI 的 AmountInTime 映射没配好时必须用这个，否则部分切割明细全卡 RETRY。
   --   TRUE  = 阶段B：KNI 配好并验收后改 TRUE 重编译，才真下发隐藏段。
-  G_HIDE_ENABLED CONSTANT BOOLEAN := FALSE;
+  -- 2026-12-17 修复: 生产 IF5 仅配了 S18_M6_HideShift(筛选 SHIFT_AFTER LIKE 'HIDE:%'),
+  -- 必须置 TRUE 才下发隐藏段, 否则全日/半天切割均被 S18 跳过。
+  G_HIDE_ENABLED CONSTANT BOOLEAN := TRUE;
 
   -- ★开关2：HideHours 口径
-  --   FALSE = 实际请假时长（ACT_END-ACT_START），不含午休（推荐）
-  --   TRUE  = 旧接口口径，上半天算到用餐结束、下半天从用餐开始（需用餐段表可见）
-  G_USE_MEAL     CONSTANT BOOLEAN := FALSE;
+  --   FALSE = 实际请假时长（ACT_END-ACT_START），不含午休
+  --   TRUE  = 排除午休口径（2026-12-18 实测拍板）：上半天藏到用餐结束、下半天从用餐开始藏
+  G_USE_MEAL     CONSTANT BOOLEAN := TRUE;
 
   -- 私有：员工是否存在于人员主数据视图
   -- 测试环境命中率极低（已定案跨环境差异），不能因此把整批 SHIFT_CUT 判 FAILED。
@@ -68,9 +70,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
   END pr_shift_span;
 
   -- 私有：固定用餐段（仅 G_USE_MEAL=TRUE 用；表不可见时返回 NULL 由调用方兜底）
+  -- 2026-12-18 修复: 对齐 21 包口径——补 workrule 生效期过滤、限定餐起落在班次区间内(排除20:00晚餐)、
+  -- 并对负值 deductrule.amount 取 ABS(实测 -6300s = 1.75h, 12:15→14:00)。
   PROCEDURE pr_meal_span(p_emp   IN  VARCHAR2,
                          p_date  IN  DATE,
                          p_shift IN  VARCHAR2,
+                         p_lo    IN  DATE,
+                         p_hi    IN  DATE,
                          p_m1    OUT DATE,
                          p_m2    OUT DATE) IS
     v_fix NUMBER;
@@ -78,19 +84,25 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
   BEGIN
     p_m1 := NULL; p_m2 := NULL;
     EXECUTE IMMEDIATE
-      'SELECT MIN(t6.fix_meal_start), MIN(t6.amount) FROM shiftassignmnt t1 ' ||
-      '  JOIN shiftsegment t2     ON t1.shiftcodeid = t2.shiftcodeid ' ||
-      '  JOIN workrule t3         ON t2.workruleid = t3.workruleid ' ||
-      '  JOIN workruledeductmm t5 ON t3.effworkruleid = t5.effworkruleid ' ||
-      '  JOIN deductrule t6       ON t5.deductruleid = t6.deductruleid AND t6.type = ''F'' ' ||
-      ' WHERE t1.employeeid = (SELECT personid FROM vp_employeev42 WHERE personnum = :1) ' ||
-      '   AND TRUNC(t1.shiftstartdate) = TRUNC(:2) ' ||
-      '   AND TO_CHAR(t1.shiftcodeid) = :3 ' ||
-      '   AND t1.deletedsw = 0 AND t1.shifttypeid = 1'
-      INTO v_fix, v_amt USING p_emp, p_date, p_shift;
+      'SELECT MIN(dr.fix_meal_start), MIN(dr.amount) ' ||
+      '  FROM shiftsegment ss ' ||
+      '  JOIN workrule wr         ON wr.workruleid = ss.workruleid ' ||
+      '  JOIN workruledeductmm dm ON dm.effworkruleid = wr.effworkruleid ' ||
+      '  JOIN deductrule dr       ON dr.deductruleid = dm.deductruleid AND dr.type = ''F'' ' ||
+      ' WHERE TO_CHAR(ss.shiftcodeid) = :1 ' ||
+      '   AND TRUNC(:2) >= wr.effectivedtm ' ||
+      '   AND TRUNC(:2) <  wr.expirationdtm ' ||
+      '   AND NVL(dr.amount, 0) <= 0 ' ||
+      '   AND dr.fix_meal_start IS NOT NULL ' ||
+      '   AND dr.fix_meal_start >= :3 ' ||
+      '   AND dr.fix_meal_start <= :4'
+      INTO v_fix, v_amt
+      USING p_shift, p_date, p_date,
+            (p_lo - TRUNC(p_lo)) * 86400,
+            (p_hi - TRUNC(p_lo)) * 86400;
     IF v_fix IS NOT NULL THEN
-      p_m1 := TRUNC(p_date) + v_fix / 86400;
-      p_m2 := p_m1 + NVL(v_amt, 0) / 86400;
+      p_m1 := TRUNC(p_lo) + v_fix / 86400;
+      p_m2 := p_m1 + ABS(NVL(v_amt, 0)) / 86400;
     END IF;
   EXCEPTION
     WHEN OTHERS THEN
@@ -313,9 +325,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
                    AND d.ACT_END   > d.ACT_START
                    AND NOT EXISTS (
                          SELECT 1 FROM LEAVE_DAILY_DETAIL c
-                          WHERE c.BATCH_ID = p_batch_id
+                          WHERE c.REF_DETAIL_ID = d.DETAIL_ID
                             AND c.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
-                            AND c.REF_DETAIL_ID = d.DETAIL_ID)
+                            AND NVL(c.EXCEPTION_FLAG, 'N') = 'N'
+                            AND (c.BATCH_ID = p_batch_id
+                                 OR c.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS))
                  ORDER BY d.ACT_START, d.ACT_END) t;
 
         IF NVL(v_fr.COUNT, 0) = 0 THEN
@@ -400,16 +414,17 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
 
         -- 可选：按旧接口口径扩到用餐边界（G_USE_MEAL=TRUE 才生效）
         IF G_USE_MEAL THEN
-          pr_meal_span(r.EMPLOYEE_NO, r.LEAVE_DATE, TRIM(r.SHIFT_BEFORE), v_m1, v_m2);
+          pr_meal_span(r.EMPLOYEE_NO, r.LEAVE_DATE, TRIM(r.SHIFT_BEFORE), v_lo, v_hi, v_m1, v_m2);
           IF v_m1 IS NULL THEN
             v_m1 := TRUNC(r.LEAVE_DATE) + 12 / 24;   -- 兜底 12:00-14:00
             v_m2 := v_m1 + 2 / 24;
           END IF;
-          IF v_as(1) <= v_lo AND v_ae(1) < v_hi AND v_ae(1) <= v_m2 THEN
-            v_start := TO_CHAR(v_lo, 'HH24:MI');           -- 上半天：隐藏到用餐结束
+          -- 仅当请假边界紧贴午休段时才把午休一并隐藏（避免 2 小时短假误吞午休）
+          IF v_as(1) <= v_lo AND v_ae(1) >= v_m1 AND v_ae(1) <= v_m2 THEN
+            v_start := TO_CHAR(v_lo, 'HH24:MI');           -- 上半天：隐藏到用餐结束(剩下午班次)
             v_hours := ROUND((v_m2 - v_lo) * 24, 2);
-          ELSIF v_as(1) > v_lo AND v_ae(1) >= v_hi AND v_as(1) >= v_m1 THEN
-            v_start := TO_CHAR(v_m1, 'HH24:MI');           -- 下半天：用餐开始到班次结束
+          ELSIF v_as(1) >= v_m1 AND v_as(1) <= v_m2 AND v_ae(1) >= v_hi THEN
+            v_start := TO_CHAR(v_m1, 'HH24:MI');           -- 下半天：从用餐开始隐藏到班次结束(剩上午班次)
             v_hours := ROUND((v_hi - v_m1) * 24, 2);
           END IF;
         END IF;
@@ -581,7 +596,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     END LOOP;
 
     BEGIN
-      pkg_leave_parse.refresh_doc_status;
+      pkg_leave_parse.refresh_doc_status(p_batch_id);
     EXCEPTION
       WHEN OTHERS THEN NULL;
     END;
@@ -652,9 +667,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
            AND d.ACT_END   > d.ACT_START
            AND NOT EXISTS (
                  SELECT 1 FROM LEAVE_DAILY_DETAIL c
-                  WHERE c.BATCH_ID = p_batch_id
+                  WHERE c.REF_DETAIL_ID = d.DETAIL_ID
                     AND c.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
-                    AND c.REF_DETAIL_ID = d.DETAIL_ID);
+                    AND NVL(c.EXCEPTION_FLAG, 'N') = 'N'
+                    AND (c.BATCH_ID = p_batch_id
+                         OR c.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS));
 
         IF NVL(v_n, 0) = 0 THEN
           v_none := v_none + 1;

@@ -1,11 +1,11 @@
 <?xml version='1.0' encoding='utf-8' ?>
 <!-- Connect Link File -->
 <Link>
-<FileFingerprint>[2846947898]</FileFingerprint>
+<FileFingerprint>[2619406897]</FileFingerprint>
 <FullName>[VIVO_Leave_S18_M6_HideShift.KNX]</FullName>
 <Version>[8.1.7.1378]</Version>
-<Modified>46352</Modified>
-<VailidationStamp>-1625489876</VailidationStamp>
+<Modified>46373</Modified>
+<VailidationStamp>1616619030</VailidationStamp>
 <ActiveEmpsOnly>1</ActiveEmpsOnly>
 <ADPBatchNumber>50</ADPBatchNumber>
 <ADPCompany></ADPCompany>
@@ -1146,7 +1146,7 @@
 <Namespace></Namespace>
 </OutputField>
 </VariableFields>
-<SQLQuery>[SELECT d.DETAIL_ID AS DETAIL_ID,&#xA;       d.EMPLOYEE_NO AS EMPLOYEE_NO,&#xA;       TO_CHAR(d.LEAVE_DATE,&apos;YYYY-MM-DD&apos;) AS SHIFT_DATE,&#xA;       SUBSTR(d.SHIFT_AFTER,6,5) AS START_TIME,&#xA;       SUBSTR(d.SHIFT_AFTER,12) AS HIDE_HOURS,&#xA;       d.BATCH_ID||&apos;/&apos;||d.DETAIL_ID AS COMMENT_TEXT,&#xA;       d.BATCH_ID AS BATCH_ID&#xA;  FROM LEAVE_DAILY_DETAIL d&#xA; WHERE d.BATCH_ID=(SELECT B.BATCH_ID FROM LEAVE_BATCH B&#xA;                    WHERE B.BATCH_STATUS=&apos;RUNNING&apos; AND ROWNUM=1)&#xA;   AND d.TASK_TYPE=&apos;SHIFT_CUT&apos; AND d.EXCEPTION_FLAG=&apos;N&apos;&#xA;   AND d.STATUS=&apos;PROCESSING&apos; AND d.SHIFT_AFTER LIKE &apos;HIDE:%&apos;&#xA; ORDER BY d.EMPLOYEE_NO, d.LEAVE_DATE, d.DETAIL_ID;]</SQLQuery>
+<SQLQuery>[SELECT d.DETAIL_ID AS DETAIL_ID,&#xA;       d.EMPLOYEE_NO AS EMPLOYEE_NO,&#xA;       TO_CHAR(d.LEAVE_DATE,&apos;YYYY-MM-DD&apos;) AS SHIFT_DATE,&#xA;       SUBSTR(d.SHIFT_AFTER,6,5) AS START_TIME,&#xA;       SUBSTR(d.SHIFT_AFTER,12) AS HIDE_HOURS,&#xA;       d.BATCH_ID||&apos;/&apos;||d.DETAIL_ID AS COMMENT_TEXT,&#xA;       d.BATCH_ID AS BATCH_ID&#xA;  FROM LEAVE_DAILY_DETAIL d&#xA; WHERE d.BATCH_ID= (SELECT BATCH_ID&#xA;                     FROM (SELECT BATCH_ID&#xA;                             FROM LEAVE_BATCH&#xA;                            WHERE BATCH_STATUS = &apos;RUNNING&apos;&#xA;                            ORDER BY CREATED_TIME DESC, SEQ_NO DESC)&#xA;                    WHERE ROWNUM = 1)&#xA;   AND d.TASK_TYPE=&apos;SHIFT_CUT&apos; AND d.EXCEPTION_FLAG=&apos;N&apos;&#xA;   AND d.STATUS=&apos;PROCESSING&apos; AND d.SHIFT_AFTER LIKE &apos;HIDE:%&apos;&#xA; ORDER BY d.EMPLOYEE_NO, d.LEAVE_DATE, d.DETAIL_ID;]</SQLQuery>
 <SourceProfile></SourceProfile>
 <LinkPassword></LinkPassword>
 <OutputRecords>

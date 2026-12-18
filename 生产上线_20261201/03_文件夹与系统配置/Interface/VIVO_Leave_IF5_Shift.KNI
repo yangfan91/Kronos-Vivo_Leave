@@ -1,10 +1,10 @@
 <?xml version='1.0' encoding='utf-8' ?>
 <!-- Connect Interface File -->
 <Interface>
-<FileFingerprint>[3780976752]</FileFingerprint>
+<FileFingerprint>[2759230052]</FileFingerprint>
 <Version>[8.1.7.1378]</Version>
-<Modified>46352</Modified>
-<FileName>[D:\72136132\Desktop\newInterface\VIVO_Leave_IF5_Shift.KNI]</FileName>
+<Modified>46373</Modified>
+<FileName>[D:\Kronos\InterfaceDesigner\VIVO_Leave_IF5_Shift.KNI]</FileName>
 <RegisteredFingerprint></RegisteredFingerprint>
 <CurrentFingerprint></CurrentFingerprint>
 <Signature></Signature>
@@ -95,7 +95,7 @@
 <RenameLRS>2</RenameLRS>
 <LRSName></LRSName>
 <OutputXMLUseSSL>0</OutputXMLUseSSL>
-<XMLUseTA>0</XMLUseTA>
+<XMLUseTA>2</XMLUseTA>
 <XMLTABatchName></XMLTABatchName>
 <SourceUser></SourceUser>
 <SourcePassword></SourcePassword>
@@ -115,7 +115,7 @@
 <InterfaceOverrideOptions>0</InterfaceOverrideOptions>
 <StepType>0</StepType>
 <LinkOrCommand>[VIVO_Leave_S18_M6_HideShift.KNX]</LinkOrCommand>
-<LinkValidationStamp>-1625489876</LinkValidationStamp>
+<LinkValidationStamp>1616619030</LinkValidationStamp>
 <LinkRunOptionsType>
 <RunOptions>
 <LinkConfirm>0</LinkConfirm>

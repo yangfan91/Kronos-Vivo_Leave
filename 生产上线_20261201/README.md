@@ -1,7 +1,7 @@
 # 生产上线包 · Kronos 请假同步（重构版）
 
 📅 2026-12-01 ｜ 目标：Kronos Oracle 11g+（`TKCSOWNER`）+ WFC + Interface Designer
-🔄 **2026-12-16 更新（76 号）**：`PAYRULE`/`ENABLED`/`EFFECTIVE_DATE` 三列已从表A `BPM_LEAVE_TYPE_MAP` 回迁到表B `BPM_PAYCODE_CFG`：`PAYRULE` 在 field# 5，`ENABLED`/`EFFECTIVE_DATE` 在 field# 12/13（`MIN_HOURS..DEFAULT_START` 为 6..11，`REMARK` 为 14）。
+🔄 **2026-12-16 更新（76 号 / 2026-12-17 实配同步）**：`PAYRULE`/`ENABLED`/`EFFECTIVE_DATE` 三列已从表A `BPM_LEAVE_TYPE_MAP` 回迁到表B `BPM_PAYCODE_CFG`：`.TBL` 与 C02 中 `PAYRULE` 在 **field# 2**（`WORKDAY/RESTDAY/HOLIDAY_PAYCODE` 为 3..5），`MIN_HOURS..DEFAULT_START` 为 6..11，`ENABLED`/`EFFECTIVE_DATE` 在 12/13，`REMARK` 为 14。
 本包内 `10_配置表_最终态.sql`、`70_配置种子数据.sql`、两张 `.TBL`、`21`/`41` 包体、`05_配置表专项验收.sql`、`02_WFC...md` 已全部为 **表A 2 列 / 表B 14 列** 口径。
 已上线库请改跑 `重构脚本/76.1~76.5` 增量（不必重建库；若表B 三列已在旧版 76.1 中追加到物理末尾，改跑 `76.1R` 仅重排表B 并重灌 STG/_BAK）；本包适用于全新空库或按新口径重装。
 
@@ -24,7 +24,7 @@
 │   ├─ 30_暂存表.sql               BPM_LEAVE_STG + LEAVE_IMPORT_STG + 触发器
 │   ├─ 40_M5核对基线.sql           M5 基线 4 列 + 基线表 + 序列（幂等）
 │   ├─ 50_M3M4核对基线.sql         M3/M4 基线 6 列
-│   ├─ 60_批次登记表.sql           LEAVE_BATCH + 2 索引
+│   ├─ 60_批次登记表.sql           LEAVE_BATCH + 3 索引（含单 RUNNING 唯一索引）
 │   └─ 70_配置种子数据.sql         表A 21 行 + 表B 21 行（可选）
 │
 ├─ 02_建过程/                      ← 阶段 2（40 分钟）
@@ -44,8 +44,7 @@
 │   ├─ 02_WFC配置表TBL与KNI装载Link.md    两张 .TBL + C01/C02 的 field#
 │   ├─ 03_ID侧26步与6个Process.md        IF1~IF6 全部 Step 与 Source
 │   ├─ 04_调度与告警.md                  首轮手工 / WIM 三项 / 日频 / A1 告警
-│   ├─ BPM_LEAVE_TYPE_MAP.TBL            表A 样例（21 行，可直接粘贴）
-│   └─ BPM_PAYCODE_CFG.TBL               表B 样例（21 行）
+│   └─ Interface/                        全部 .KNI/.KNX 及 2 份配置 .TBL（BPM_LEAVE_TYPE_MAP.TBL / BPM_PAYCODE_CFG.TBL）
 │
 └─ 04_验收与回滚/                   ← 阶段 7~8 + 出问题时
     ├─ 00_上线核对清单_打印版.md      ⭐ 一页打勾表（含签字栏），上线当天拿这张

@@ -216,6 +216,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cfg_sync IS
       ROLLBACK;
       RAISE;
   END sp_sync_from_tbl;
+
+  -- 2026-12-18 新增：自治事务包装函数，供 WIM Source SQL Query 以 SELECT ... FROM DUAL 方式调用
+  FUNCTION f_sync_from_tbl(p_disable_missing IN VARCHAR2 DEFAULT 'N') RETURN VARCHAR2 IS
+    PRAGMA AUTONOMOUS_TRANSACTION;
+  BEGIN
+    sp_sync_from_tbl(p_disable_missing);
+    RETURN 'OK';
+  END f_sync_from_tbl;
 END pkg_leave_cfg_sync;
 /
 

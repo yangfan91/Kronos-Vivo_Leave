@@ -44,16 +44,17 @@ COMMENT ON COLUMN BPM_LEAVE_TYPE_MAP.KRONOS_LEAVE_CODE IS '逻辑映射名(非�
 -- ---------------------------------------------------------------------------
 -- §2 表B：KRONOS_LEAVE_CODE → 工作日/休息日/节假日真实付码 + 配置（14 业务列）
 --     业务键：KRONOS_LEAVE_CODE（唯一）
---     76号：PAYRULE/ENABLED/EFFECTIVE_DATE 回迁到本表：field#5=PAYRULE，
---           field#12=ENABLED、field#13=EFFECTIVE_DATE（REMARK 移到 field#14）
+--     76号(2026-12-17 同步实配口径)：PAYRULE/ENABLED/EFFECTIVE_DATE 回迁到本表；
+--     TBL/C02 列序为 field#2=PAYRULE，field#3..5=WORKDAY/RESTDAY/HOLIDAY_PAYCODE，
+--     field#12=ENABLED、field#13=EFFECTIVE_DATE、field#14=REMARK（WFC 按 Column Name 写入 STG，物理列序保持兼容）
 -- ---------------------------------------------------------------------------
 CREATE TABLE BPM_PAYCODE_CFG (
     CFG_ID             NUMBER(10)     NOT NULL,
-    KRONOS_LEAVE_CODE  VARCHAR2(100)  NOT NULL,   -- field 1
-    WORKDAY_PAYCODE    VARCHAR2(100)  NOT NULL,   -- field 2
-    RESTDAY_PAYCODE    VARCHAR2(100),             -- field 3
-    HOLIDAY_PAYCODE    VARCHAR2(100),             -- field 4
-    PAYRULE            VARCHAR2(100),             -- field 5
+    KRONOS_LEAVE_CODE  VARCHAR2(100)  NOT NULL,   -- TBL field 1
+    WORKDAY_PAYCODE    VARCHAR2(100)  NOT NULL,   -- TBL field 3
+    RESTDAY_PAYCODE    VARCHAR2(100),             -- TBL field 4
+    HOLIDAY_PAYCODE    VARCHAR2(100),             -- TBL field 5
+    PAYRULE            VARCHAR2(100),             -- TBL field 2
     MIN_HOURS          NUMBER(5,2),               -- field 6
     UNIT               NUMBER(5,2),               -- field 7
     MAX_HOURS          NUMBER(5,2),               -- field 8
@@ -97,11 +98,11 @@ CREATE TABLE BPM_LEAVE_TYPE_MAP_STG (
 COMMENT ON TABLE BPM_LEAVE_TYPE_MAP_STG IS '表A TBL中转,2列全文本,列序=field#1..2(76号)';
 
 CREATE TABLE BPM_PAYCODE_CFG_STG (
-    KRONOS_LEAVE_CODE  VARCHAR2(100),   -- field 1
-    WORKDAY_PAYCODE    VARCHAR2(100),   -- field 2
-    RESTDAY_PAYCODE    VARCHAR2(100),   -- field 3
-    HOLIDAY_PAYCODE    VARCHAR2(100),   -- field 4
-    PAYRULE            VARCHAR2(100),   -- field 5
+    KRONOS_LEAVE_CODE  VARCHAR2(100),   -- TBL field 1
+    WORKDAY_PAYCODE    VARCHAR2(100),   -- TBL field 3
+    RESTDAY_PAYCODE    VARCHAR2(100),   -- TBL field 4
+    HOLIDAY_PAYCODE    VARCHAR2(100),   -- TBL field 5
+    PAYRULE            VARCHAR2(100),   -- TBL field 2
     MIN_HOURS          VARCHAR2(20),    -- field 6
     UNIT               VARCHAR2(20),    -- field 7
     MAX_HOURS          VARCHAR2(20),    -- field 8
