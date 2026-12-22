@@ -107,11 +107,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     RETURNING DETAIL_ID INTO g_last_detail_id;
   END pr_insert_exception;
 
+  -- 2026-12-22 经生产 Kronos 实证确认:
+  --   1/2 = 白班上半天/下半天; 3/4 = 夜班上半夜/下半夜(如 20:00-05:30)
   FUNCTION pr_slot_kind(p_slot IN VARCHAR2) RETURN NUMBER IS
   BEGIN
     IF TRIM(p_slot) IN ('1', '3') THEN
       RETURN 1;
-    ELSIF TRIM(p_slot) = '2' THEN
+    ELSIF TRIM(p_slot) IN ('2', '4') THEN
       RETURN 2;
     ELSE
       RETURN NULL;
@@ -389,7 +391,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
 
     IF v_start_kind IS NULL OR v_end_kind IS NULL THEN
       pr_insert_exception(p_batch_id, p_tmp, TRUNC(p_tmp.APPLY_START),
-                          '日期型单槽位缺失或不支持(仅识别原始值1/3=上午,2=下午;0/空值不得猜测),转人工',
+                          '日期型单槽位缺失或不支持(仅识别原始值1/3=前半班,2/4=后半班;0/空值不得猜测),转人工',
                           p_calc_basis => '{"derive":"DATE_SLOT_ERROR",' || v_slot_basis || '}');
       RETURN;
     END IF;
