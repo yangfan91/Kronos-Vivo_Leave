@@ -54,6 +54,7 @@ END;
 --     跨版本关联语义待 BPM 数据实证确认
 -- ----------------------------------------------------------------------------
 ALTER TABLE LEAVE_RAW_RECORD ADD (MAP_DOC_NO VARCHAR2(64));
+CREATE INDEX IDX_RAW_MAP_DOC ON LEAVE_RAW_RECORD (MAP_DOC_NO);
 COMMENT ON COLUMN LEAVE_RAW_RECORD.MAP_DOC_NO IS '修改/取消单关联原单据编号(BPM MAPBPMDOCSN);跨版本关联语义待 BPM 数据实证确认';
 
 -- ----------------------------------------------------------------------------

@@ -1152,33 +1152,70 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
 
   -- --------------------------------------------------------------------------
   -- sp_stage_to_raw 实现:见包头注释(M1 Connect 方案,替代 sp_load_raw)
+  -- 2026-12-22 升级(支持 BPM「一单多人 / 同人多假种」及修改单删人自动取消):
+  --   1. DOC_NO 统一按「FBPMDOCSN#APPLYER_NUMBER#LEAVE_TYPE_BPM」拆分为人×假种独立键
+  --      (同快照内同人同假种多段再拼 #MMDD),原 BPM 单号存入 MAP_DOC_NO;
+  --   2. 修改单(PUSHNODE IN ('2','3') AND ISVALID='Y')按全量快照语义处理:
+  --      · 新增人员(无历史有效版)自动降级为 ADD,不再误报无上版本;
+  --      · 未变更人员(假种/起止/时长/槽位全一致)直接跳过,避免无谓删卡重写;
+  --      · 被删人员(同 MAP_DOC_NO 历史有效但不在本轮快照中)自动补插 CANCEL 记录。
   -- --------------------------------------------------------------------------
   PROCEDURE sp_stage_to_raw(p_batch_id IN VARCHAR2) IS
-    v_scan    NUMBER := 0;
-    v_insert  NUMBER := 0;
-    v_skip    NUMBER := 0;
-    v_err     NUMBER := 0;
-    v_dup     NUMBER;
-    v_version NUMBER;
-    v_start   DATE;
-    v_end     DATE;
-    v_app     DATE;
-    v_op      VARCHAR2(10);
-    -- 2026-12-17 修复:
-    --   1. 增加确定性排序(同秒内 ADD -> MODIFY -> CANCEL), 避免版本号倒挂;
-    --   2. 判重兼容 APPROVE_TIME IS NULL;
-    --   3. 行级异常隔离: 单行脏数据不阻塞整批入库, 仅删除已成功/已跳过的 STG 行。
+    v_scan        NUMBER := 0;
+    v_insert      NUMBER := 0;
+    v_skip        NUMBER := 0;
+    v_auto_cancel NUMBER := 0;
+    v_err         NUMBER := 0;
+    v_dup         NUMBER;
+    v_version     NUMBER;
+    v_start       DATE;
+    v_end         DATE;
+    v_app         DATE;
+    v_op          VARCHAR2(10);
+    v_bpm_doc     VARCHAR2(64);
+    v_emp_no      VARCHAR2(32);
+    v_lt_key      VARCHAR2(30);
+    v_doc_no      VARCHAR2(64);
+    v_app_key     VARCHAR2(20);
+
+    v_has_prev    BOOLEAN;
+    v_prev_ver    NUMBER;
+    v_prev_op     VARCHAR2(10);
+    v_prev_lt     VARCHAR2(100);
+    v_prev_s      DATE;
+    v_prev_e      DATE;
+    v_prev_dur    NUMBER(8,2);
+    v_prev_ss     VARCHAR2(2);
+    v_prev_es     VARCHAR2(2);
+
+    TYPE t_date_map IS TABLE OF DATE INDEX BY VARCHAR2(64);
+    TYPE t_flag_map IS TABLE OF CHAR(1) INDEX BY VARCHAR2(200);
+    v_mod_docs    t_date_map;
+    v_mod_seen    t_flag_map;
+    v_can_docs    t_date_map;
+    v_key_doc     VARCHAR2(64);
+    v_latest_app  DATE;
+
     CURSOR c_stg IS
       SELECT s.ROWID AS stg_rowid,
              s.FBPMDOCSN, s.MAPBPMDOCSN, s.APPLYER_NUMBER, s.LEAVE_TYPE_BPM,
              s.START_TIME, s.END_TIME, s.DURATION, s.PUSHNODE, s.ISVALID,
-             s.LEAVESTARTTIMESLOT, s.LEAVEENDTIMESLOT, s.APPROVE_TIME
+             s.LEAVESTARTTIMESLOT, s.LEAVEENDTIMESLOT, s.APPROVE_TIME,
+             COUNT(*) OVER (
+               PARTITION BY TRIM(s.FBPMDOCSN),
+                            TRIM(s.APPLYER_NUMBER),
+                            TRIM(s.LEAVE_TYPE_BPM),
+                            s.APPROVE_TIME
+             ) AS same_key_cnt
         FROM BPM_LEAVE_STG s
        ORDER BY s.APPROVE_TIME NULLS LAST,
                 s.FBPMDOCSN,
                 CASE WHEN s.ISVALID = 'N' THEN 3
                      WHEN s.PUSHNODE IN ('2', '3') THEN 2
-                     ELSE 1 END;
+                     ELSE 1 END,
+                s.APPLYER_NUMBER,
+                s.LEAVE_TYPE_BPM,
+                s.START_TIME;
   BEGIN
     FOR r IN c_stg LOOP
       v_scan := v_scan + 1;
@@ -1192,14 +1229,82 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
           v_op := PKG_LEAVE_CONST.C_OP_ADD;
         END IF;
 
-        v_start := fn_to_dt(r.START_TIME);
-        v_end   := fn_to_dt(r.END_TIME);
-        v_app   := fn_to_dt(r.APPROVE_TIME);
+        v_start   := fn_to_dt(r.START_TIME);
+        v_end     := fn_to_dt(r.END_TIME);
+        v_app     := fn_to_dt(r.APPROVE_TIME);
+        v_bpm_doc := TRIM(r.FBPMDOCSN);
+        v_emp_no  := TRIM(r.APPLYER_NUMBER);
+        v_lt_key  := SUBSTR(REPLACE(TRIM(NVL(r.LEAVE_TYPE_BPM, 'NA')), '#', '_'), 1, 20);
 
-        -- 兼容 APPROVE_TIME 为 NULL 的三键幂等判重
+        IF r.same_key_cnt > 1 AND v_start IS NOT NULL THEN
+          v_doc_no := SUBSTR(v_bpm_doc || '#' || v_emp_no || '#' ||
+                             SUBSTR(v_lt_key, 1, 14) || '#' || TO_CHAR(v_start, 'MMDD'), 1, 64);
+        ELSE
+          v_doc_no := SUBSTR(v_bpm_doc || '#' || v_emp_no || '#' || v_lt_key, 1, 64);
+        END IF;
+
+        v_app_key := NVL(TO_CHAR(v_app, 'YYYYMMDDHH24MISS'), 'NULL');
+
+        -- 先登记本轮快照成员(无论下方是否跳过,都要确保被留用人员不被误判为删人)
+        IF r.ISVALID = 'Y' AND r.PUSHNODE IN ('2', '3') THEN
+          IF NOT v_mod_docs.EXISTS(v_bpm_doc)
+             OR (v_app IS NOT NULL AND (v_mod_docs(v_bpm_doc) IS NULL OR v_app > v_mod_docs(v_bpm_doc))) THEN
+            v_mod_docs(v_bpm_doc) := v_app;
+          END IF;
+          v_mod_seen(v_bpm_doc || '|' || v_app_key || '|' || v_doc_no) := 'Y';
+        ELSIF r.ISVALID = 'N' THEN
+          IF NOT v_can_docs.EXISTS(v_bpm_doc)
+             OR (v_app IS NOT NULL AND (v_can_docs(v_bpm_doc) IS NULL OR v_app > v_can_docs(v_bpm_doc))) THEN
+            v_can_docs(v_bpm_doc) := v_app;
+          END IF;
+        END IF;
+
+        -- 查询该人×假种的最新历史版本
+        v_has_prev := FALSE;
+        v_prev_ver := 0;
+        BEGIN
+          SELECT DOC_VERSION, OPERATION_TYPE, LEAVE_TYPE_BPM,
+                 APPLY_START, APPLY_END, APPLY_DURATION,
+                 LEAVE_START_SLOT, LEAVE_END_SLOT
+            INTO v_prev_ver, v_prev_op, v_prev_lt,
+                 v_prev_s, v_prev_e, v_prev_dur,
+                 v_prev_ss, v_prev_es
+            FROM (SELECT DOC_VERSION, OPERATION_TYPE, LEAVE_TYPE_BPM,
+                         APPLY_START, APPLY_END, APPLY_DURATION,
+                         LEAVE_START_SLOT, LEAVE_END_SLOT
+                    FROM LEAVE_RAW_RECORD
+                   WHERE DOC_NO = v_doc_no
+                   ORDER BY DOC_VERSION DESC)
+           WHERE ROWNUM = 1;
+          v_has_prev := TRUE;
+        EXCEPTION
+          WHEN NO_DATA_FOUND THEN
+            v_has_prev := FALSE;
+            v_prev_ver := 0;
+        END;
+
+        -- 修改单全量快照智能归一:
+        --   1) 本人在历史中无有效记录(新加入或曾取消) -> 按 ADD 处理
+        --   2) 本人内容与上一有效版完全一致 -> 跳过,不重复折腾 Kronos
+        IF v_op = PKG_LEAVE_CONST.C_OP_MODIFY THEN
+          IF (NOT v_has_prev) OR v_prev_op = PKG_LEAVE_CONST.C_OP_CANCEL THEN
+            v_op := PKG_LEAVE_CONST.C_OP_ADD;
+          ELSIF NVL(TRIM(v_prev_lt), '~') = NVL(TRIM(r.LEAVE_TYPE_BPM), '~')
+            AND NVL(v_prev_s, DATE '1900-01-01') = NVL(v_start, DATE '1900-01-01')
+            AND NVL(v_prev_e, DATE '1900-01-01') = NVL(v_end, DATE '1900-01-01')
+            AND NVL(v_prev_dur, -1) = NVL(r.DURATION, -1)
+            AND NVL(TRIM(v_prev_ss), '~') = NVL(TRIM(r.LEAVESTARTTIMESLOT), '~')
+            AND NVL(TRIM(v_prev_es), '~') = NVL(TRIM(r.LEAVEENDTIMESLOT), '~') THEN
+            v_skip := v_skip + 1;
+            DELETE FROM BPM_LEAVE_STG WHERE ROWID = r.stg_rowid;
+            CONTINUE;
+          END IF;
+        END IF;
+
+        -- 兼容 APPROVE_TIME 为 NULL 的三键幂等判重(DOC_NO 已包含工号与假种)
         SELECT COUNT(*) INTO v_dup
           FROM LEAVE_RAW_RECORD
-         WHERE DOC_NO         = r.FBPMDOCSN
+         WHERE DOC_NO         = v_doc_no
            AND OPERATION_TYPE = v_op
            AND (APPROVE_TIME = v_app OR (APPROVE_TIME IS NULL AND v_app IS NULL));
         IF v_dup > 0 THEN
@@ -1208,9 +1313,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
           CONTINUE;
         END IF;
 
-        SELECT NVL(MAX(DOC_VERSION), 0) + 1 INTO v_version
-          FROM LEAVE_RAW_RECORD
-         WHERE DOC_NO = r.FBPMDOCSN;
+        v_version := v_prev_ver + 1;
 
         INSERT INTO LEAVE_RAW_RECORD
             (RAW_ID, SOURCE_TYPE, DOC_NO, DOC_VERSION, OPERATION_TYPE,
@@ -1220,10 +1323,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         VALUES
             (SEQ_LEAVE_RAW_RECORD.NEXTVAL,
              PKG_LEAVE_CONST.C_SRC_BPM_PUSH,
-             r.FBPMDOCSN,
+             v_doc_no,
              v_version,
              v_op,
-             r.APPLYER_NUMBER,
+             v_emp_no,
              r.LEAVE_TYPE_BPM,
              v_start,
              v_end,
@@ -1232,7 +1335,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
              r.LEAVESTARTTIMESLOT,
              r.LEAVEENDTIMESLOT,
              v_app,
-             r.MAPBPMDOCSN,
+             v_bpm_doc,
              p_batch_id);
 
         DELETE FROM BPM_LEAVE_STG WHERE ROWID = r.stg_rowid;
@@ -1242,14 +1345,128 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
           ROLLBACK TO sp_stg_row;
           v_err := v_err + 1;
           DBMS_OUTPUT.PUT_LINE('sp_stage_to_raw 行异常跳过 DOC=' ||
-                               NVL(r.FBPMDOCSN, 'NULL') || ' ERR=' || SUBSTR(SQLERRM, 1, 200));
+                               NVL(r.FBPMDOCSN, 'NULL') || ' EMP=' ||
+                               NVL(r.APPLYER_NUMBER, 'NULL') || ' ERR=' || SUBSTR(SQLERRM, 1, 200));
       END;
+    END LOOP;
+
+    -- ------------------------------------------------------------------------
+    -- Phase 2: 修改单全量快照差集 -> 自动给「被删除的人员/假种行」补插 CANCEL
+    -- ------------------------------------------------------------------------
+    v_key_doc := v_mod_docs.FIRST;
+    WHILE v_key_doc IS NOT NULL LOOP
+      v_latest_app := v_mod_docs(v_key_doc);
+      v_app_key    := NVL(TO_CHAR(v_latest_app, 'YYYYMMDDHH24MISS'), 'NULL');
+
+      FOR p IN (
+        SELECT r1.DOC_NO, r1.DOC_VERSION, r1.EMPLOYEE_NO, r1.LEAVE_TYPE_BPM,
+               r1.APPLY_START, r1.APPLY_END, r1.APPLY_DURATION,
+               r1.DURATION_UNIT, r1.LEAVE_START_SLOT, r1.LEAVE_END_SLOT
+          FROM LEAVE_RAW_RECORD r1
+         WHERE r1.MAP_DOC_NO = v_key_doc
+           AND r1.DOC_VERSION = (
+                 SELECT MAX(r2.DOC_VERSION)
+                   FROM LEAVE_RAW_RECORD r2
+                  WHERE r2.DOC_NO = r1.DOC_NO
+               )
+           AND r1.OPERATION_TYPE <> PKG_LEAVE_CONST.C_OP_CANCEL
+      ) LOOP
+        IF NOT v_mod_seen.EXISTS(v_key_doc || '|' || v_app_key || '|' || p.DOC_NO) THEN
+          SELECT COUNT(*) INTO v_dup
+            FROM LEAVE_RAW_RECORD
+           WHERE DOC_NO         = p.DOC_NO
+             AND OPERATION_TYPE = PKG_LEAVE_CONST.C_OP_CANCEL
+             AND (APPROVE_TIME = v_latest_app OR (APPROVE_TIME IS NULL AND v_latest_app IS NULL));
+          IF v_dup = 0 THEN
+            INSERT INTO LEAVE_RAW_RECORD
+                (RAW_ID, SOURCE_TYPE, DOC_NO, DOC_VERSION, OPERATION_TYPE,
+                 EMPLOYEE_NO, LEAVE_TYPE_BPM, APPLY_START, APPLY_END, APPLY_DURATION,
+                 DURATION_UNIT, LEAVE_START_SLOT, LEAVE_END_SLOT,
+                 APPROVE_TIME, MAP_DOC_NO, IMPORT_BATCH)
+            VALUES
+                (SEQ_LEAVE_RAW_RECORD.NEXTVAL,
+                 PKG_LEAVE_CONST.C_SRC_BPM_PUSH,
+                 p.DOC_NO,
+                 p.DOC_VERSION + 1,
+                 PKG_LEAVE_CONST.C_OP_CANCEL,
+                 p.EMPLOYEE_NO,
+                 p.LEAVE_TYPE_BPM,
+                 p.APPLY_START,
+                 p.APPLY_END,
+                 p.APPLY_DURATION,
+                 NVL(p.DURATION_UNIT, 'HOUR'),
+                 p.LEAVE_START_SLOT,
+                 p.LEAVE_END_SLOT,
+                 v_latest_app,
+                 v_key_doc,
+                 p_batch_id);
+            v_auto_cancel := v_auto_cancel + 1;
+          END IF;
+        END IF;
+      END LOOP;
+
+      v_key_doc := v_mod_docs.NEXT(v_key_doc);
+    END LOOP;
+
+    -- ------------------------------------------------------------------------
+    -- Phase 3: 整单取消(ISVALID='N')兜底 -> 同 MAP_DOC_NO 下其余在途行一并 CANCEL
+    -- ------------------------------------------------------------------------
+    v_key_doc := v_can_docs.FIRST;
+    WHILE v_key_doc IS NOT NULL LOOP
+      v_latest_app := v_can_docs(v_key_doc);
+      FOR p IN (
+        SELECT r1.DOC_NO, r1.DOC_VERSION, r1.EMPLOYEE_NO, r1.LEAVE_TYPE_BPM,
+               r1.APPLY_START, r1.APPLY_END, r1.APPLY_DURATION,
+               r1.DURATION_UNIT, r1.LEAVE_START_SLOT, r1.LEAVE_END_SLOT
+          FROM LEAVE_RAW_RECORD r1
+         WHERE r1.MAP_DOC_NO = v_key_doc
+           AND r1.DOC_VERSION = (
+                 SELECT MAX(r2.DOC_VERSION)
+                   FROM LEAVE_RAW_RECORD r2
+                  WHERE r2.DOC_NO = r1.DOC_NO
+               )
+           AND r1.OPERATION_TYPE <> PKG_LEAVE_CONST.C_OP_CANCEL
+      ) LOOP
+        SELECT COUNT(*) INTO v_dup
+          FROM LEAVE_RAW_RECORD
+         WHERE DOC_NO         = p.DOC_NO
+           AND OPERATION_TYPE = PKG_LEAVE_CONST.C_OP_CANCEL
+           AND (APPROVE_TIME = v_latest_app OR (APPROVE_TIME IS NULL AND v_latest_app IS NULL));
+        IF v_dup = 0 THEN
+          INSERT INTO LEAVE_RAW_RECORD
+              (RAW_ID, SOURCE_TYPE, DOC_NO, DOC_VERSION, OPERATION_TYPE,
+               EMPLOYEE_NO, LEAVE_TYPE_BPM, APPLY_START, APPLY_END, APPLY_DURATION,
+               DURATION_UNIT, LEAVE_START_SLOT, LEAVE_END_SLOT,
+               APPROVE_TIME, MAP_DOC_NO, IMPORT_BATCH)
+          VALUES
+              (SEQ_LEAVE_RAW_RECORD.NEXTVAL,
+               PKG_LEAVE_CONST.C_SRC_BPM_PUSH,
+               p.DOC_NO,
+               p.DOC_VERSION + 1,
+               PKG_LEAVE_CONST.C_OP_CANCEL,
+               p.EMPLOYEE_NO,
+               p.LEAVE_TYPE_BPM,
+               p.APPLY_START,
+               p.APPLY_END,
+               p.APPLY_DURATION,
+               NVL(p.DURATION_UNIT, 'HOUR'),
+               p.LEAVE_START_SLOT,
+               p.LEAVE_END_SLOT,
+               v_latest_app,
+               v_key_doc,
+               p_batch_id);
+          v_auto_cancel := v_auto_cancel + 1;
+        END IF;
+      END LOOP;
+
+      v_key_doc := v_can_docs.NEXT(v_key_doc);
     END LOOP;
 
     COMMIT;
     DBMS_OUTPUT.PUT_LINE('sp_stage_to_raw 批次 ' || p_batch_id ||
                          ' 扫描 ' || v_scan || ' / 插入 ' || v_insert ||
-                         ' / 跳过 ' || v_skip || ' / 行异常保留在STG ' || v_err);
+                         ' / 跳过 ' || v_skip || ' / 自动补取消 ' || v_auto_cancel ||
+                         ' / 行异常保留在STG ' || v_err);
   EXCEPTION
     WHEN OTHERS THEN
       ROLLBACK;
