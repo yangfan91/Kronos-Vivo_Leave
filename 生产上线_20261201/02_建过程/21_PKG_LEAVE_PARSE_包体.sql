@@ -872,6 +872,26 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     DECLARE
       v_loop_end     DATE := TRUNC(p_tmp.APPLY_END);
       v_cross_single BOOLEAN := FALSE;
+      -- 2026-12-22 修复多天不等长小时假(如 12-10 13:30 ~ 12-11 17:30 共12h 应拆为 4h+8h,而非均分 6h+6h):
+      TYPE t_num_arr IS TABLE OF NUMBER INDEX BY PLS_INTEGER;
+      v_w_arr        t_num_arr;
+      v_h_arr        t_num_arr;
+      v_use_weighted BOOLEAN := FALSE;
+      v_day_idx      PLS_INTEGER := 0;
+      v_k            PLS_INTEGER;
+      v_d_k          DATE;
+      v_day_cap      NUMBER;
+      v_gran         NUMBER;
+      v_wsum         NUMBER := 0;
+      v_alloc_sum    NUMBER := 0;
+      v_net_h        NUMBER;
+      v_ov_h         NUMBER;
+      v_brk_ov       NUMBER;
+      v_st_hr        NUMBER;
+      v_et_hr        NUMBER;
+      v_w_k          NUMBER;
+      v_sh_k         t_shift_ctx;
+      v_sh_err_k     VARCHAR2(400);
     BEGIN
       IF TRUNC(p_tmp.APPLY_END) = TRUNC(p_tmp.APPLY_START) + 1 THEN
         pr_shift_context(p_employee_no => p_tmp.EMPLOYEE_NO,
@@ -892,7 +912,109 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         END IF;
       END IF;
 
+      -- 计算总时长与天数;多天不等长小时假按每日实际覆盖班次(或标准8h工作日)权重分摊
+      IF v_unit = 'DAY' THEN
+        v_total_hours := NVL(p_tmp.APPLY_DURATION, 0) * 8;
+      ELSE
+        v_total_hours := NVL(p_tmp.APPLY_DURATION, 0);
+      END IF;
+      v_days    := v_loop_end - TRUNC(p_tmp.APPLY_START) + 1;
+      v_day_cap := NVL(v_max_hours, 8);
+      v_gran    := CASE WHEN v_inc_hours IS NOT NULL AND v_inc_hours > 0 THEN v_inc_hours ELSE 0.5 END;
+
+      IF v_days > 1 AND NOT v_cross_single
+         AND v_total_hours > 0
+         AND ABS(v_total_hours - v_days * v_day_cap) > 0.01 THEN
+        v_wsum := 0;
+        FOR k IN 1 .. v_days LOOP
+          v_d_k := TRUNC(p_tmp.APPLY_START) + (k - 1);
+          IF k > 1 AND k < v_days THEN
+            v_w_k := v_day_cap;
+          ELSE
+            pr_shift_context(p_employee_no => p_tmp.EMPLOYEE_NO,
+                             p_leave_date  => v_d_k,
+                             p_need_break  => FALSE,
+                             p_ctx         => v_sh_k,
+                             p_error       => v_sh_err_k,
+                             p_doc_no      => p_tmp.DOC_NO,
+                             p_doc_version => p_tmp.DOC_VERSION);
+            IF v_sh_err_k IS NULL AND v_sh_k.shift_start IS NOT NULL AND v_sh_k.shift_end IS NOT NULL THEN
+              v_net_h := (v_sh_k.shift_end - v_sh_k.shift_start) * 24;
+              IF v_sh_k.break_start IS NOT NULL AND v_sh_k.break_end IS NOT NULL THEN
+                v_net_h := GREATEST(0.5, v_net_h - (v_sh_k.break_end - v_sh_k.break_start) * 24);
+              END IF;
+              IF k = 1 THEN
+                IF p_tmp.APPLY_START <= v_sh_k.shift_start + 5 / 1440 THEN
+                  v_w_k := v_day_cap;
+                ELSE
+                  v_ov_h := GREATEST(0, (v_sh_k.shift_end - GREATEST(p_tmp.APPLY_START, v_sh_k.shift_start)) * 24);
+                  v_brk_ov := 0;
+                  IF v_sh_k.break_start IS NOT NULL AND v_sh_k.break_end IS NOT NULL THEN
+                    v_brk_ov := GREATEST(0, (LEAST(v_sh_k.shift_end, v_sh_k.break_end)
+                                           - GREATEST(p_tmp.APPLY_START, v_sh_k.break_start)) * 24);
+                  END IF;
+                  v_w_k := GREATEST(0.5, LEAST(v_day_cap, (v_ov_h - v_brk_ov) * v_day_cap / GREATEST(v_net_h, 0.5)));
+                END IF;
+              ELSE
+                IF p_tmp.APPLY_END >= v_sh_k.shift_end - 5 / 1440 THEN
+                  v_w_k := v_day_cap;
+                ELSE
+                  v_ov_h := GREATEST(0, (LEAST(p_tmp.APPLY_END, v_sh_k.shift_end) - v_sh_k.shift_start) * 24);
+                  v_brk_ov := 0;
+                  IF v_sh_k.break_start IS NOT NULL AND v_sh_k.break_end IS NOT NULL THEN
+                    v_brk_ov := GREATEST(0, (LEAST(p_tmp.APPLY_END, v_sh_k.break_end)
+                                           - GREATEST(v_sh_k.shift_start, v_sh_k.break_start)) * 24);
+                  END IF;
+                  v_w_k := GREATEST(0.5, LEAST(v_day_cap, (v_ov_h - v_brk_ov) * v_day_cap / GREATEST(v_net_h, 0.5)));
+                END IF;
+              END IF;
+            ELSE
+              -- 无班次(如休息日跨天年假):按标准白班 08:00-12:00 / 13:30-17:30 估算首尾权重
+              IF k = 1 THEN
+                v_st_hr := (p_tmp.APPLY_START - TRUNC(p_tmp.APPLY_START)) * 24;
+                IF v_st_hr <= 9.0 THEN
+                  v_w_k := v_day_cap;
+                ELSIF v_st_hr >= 11.5 THEN
+                  v_w_k := GREATEST(0.5, LEAST(v_day_cap, 17.5 - GREATEST(v_st_hr, 13.5)));
+                ELSE
+                  v_w_k := GREATEST(0.5, LEAST(v_day_cap, (17.5 - v_st_hr) - 1.5));
+                END IF;
+              ELSE
+                v_et_hr := (p_tmp.APPLY_END - TRUNC(p_tmp.APPLY_END)) * 24;
+                IF v_et_hr >= 17.0 THEN
+                  v_w_k := v_day_cap;
+                ELSIF v_et_hr <= 13.5 THEN
+                  v_w_k := GREATEST(0.5, LEAST(v_day_cap, LEAST(v_et_hr, 12.0) - 8.0));
+                ELSE
+                  v_w_k := GREATEST(0.5, LEAST(v_day_cap, (v_et_hr - 8.0) - 1.5));
+                END IF;
+              END IF;
+            END IF;
+          END IF;
+          v_w_arr(k) := v_w_k;
+          v_wsum     := v_wsum + v_w_k;
+        END LOOP;
+
+        IF v_wsum > 0 THEN
+          v_alloc_sum := 0;
+          FOR k IN 1 .. v_days - 1 LOOP
+            v_h_arr(k) := ROUND((v_total_hours * v_w_arr(k) / v_wsum) / v_gran) * v_gran;
+            IF v_min_hours IS NOT NULL AND v_h_arr(k) < v_min_hours THEN
+              v_h_arr(k) := v_min_hours;
+            END IF;
+            IF v_h_arr(k) > v_day_cap THEN
+              v_h_arr(k) := v_day_cap;
+            END IF;
+            v_alloc_sum := v_alloc_sum + v_h_arr(k);
+          END LOOP;
+          v_h_arr(v_days) := GREATEST(NVL(v_min_hours, v_gran),
+                                      LEAST(v_day_cap, v_total_hours - v_alloc_sum));
+          v_use_weighted := TRUE;
+        END IF;
+      END IF;
+
     WHILE v_day <= v_loop_end LOOP
+      v_day_idx := v_day_idx + 1;
       IF v_cross_single THEN
         v_seg_start := p_tmp.APPLY_START;
         v_seg_end   := p_tmp.APPLY_END;
@@ -902,14 +1024,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       END IF;
 
       IF v_seg_start <= v_seg_end THEN
-        -- 需求3.11:单日时长 = 申请时长 / 天数;按天申请 ×8 小时,按小时申请直接取小时数
-        IF v_unit = 'DAY' THEN
-          v_total_hours := NVL(p_tmp.APPLY_DURATION, 0) * 8;
+        IF v_use_weighted AND v_h_arr.EXISTS(v_day_idx) THEN
+          v_day_hours := v_h_arr(v_day_idx);
         ELSE
-          v_total_hours := NVL(p_tmp.APPLY_DURATION, 0);
+          v_day_hours := v_total_hours / v_days;
         END IF;
-        v_days      := v_loop_end - TRUNC(p_tmp.APPLY_START) + 1;
-        v_day_hours := v_total_hours / v_days;
 
         -- 需求3.4:超过 MAX_HOURS 封顶
         IF v_max_hours IS NOT NULL AND v_day_hours > v_max_hours THEN
