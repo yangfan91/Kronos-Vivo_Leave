@@ -120,7 +120,20 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
     e_dup     EXCEPTION;
     PRAGMA EXCEPTION_INIT(e_dup, -1);   -- ORA-00001 唯一约束冲突
   BEGIN
-    -- ① 串行门:已有 RUNNING 批次 → 本轮跳过
+    -- ①a 2026-12-22 运维自愈: 超过 2 小时未收口的僵死 RUNNING 批次自动标记 FAILED 释放,
+    --     防止 WIM 异常中断未走到 S21 导致后续所有定时轮次永久 SKIP:running-exists。
+    UPDATE LEAVE_BATCH
+       SET BATCH_STATUS = 'FAILED',
+           FINISH_TIME  = SYSDATE,
+           REMARK       = SUBSTR(NVL(REMARK || ';', '') ||
+                                 '超过2小时未收口,新批次建批时自动超时释放(防永久卡死)', 1, 500)
+     WHERE BATCH_STATUS = 'RUNNING'
+       AND CREATED_TIME < SYSDATE - 2 / 24;
+    IF SQL%ROWCOUNT > 0 THEN
+      COMMIT;
+    END IF;
+
+    -- ①b 串行门:仍有活跃 RUNNING 批次 → 本轮跳过
     --    理由:两轮重叠时,新一轮会插进来,导致上一轮的 f_curr_batch 取到空批次,
     --          上一轮永远跑不完;而 KNI 每轮仍显示成功。
     SELECT COUNT(*) INTO v_running

@@ -130,7 +130,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     PRAGMA AUTONOMOUS_TRANSACTION;
     CURSOR c_cut IS
       SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE, d.SHIFT_BEFORE,
-             d.RETRY_COUNT, d.ACTION_ORDER
+             d.RETRY_COUNT, d.ACTION_ORDER, d.REF_DETAIL_ID, d.KRONOS_PAYCODE
         FROM LEAVE_DAILY_DETAIL d
        WHERE d.BATCH_ID = p_batch_id
          AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
@@ -204,6 +204,52 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         v_cur := f_cur_shift(r.EMPLOYEE_NO, r.LEAVE_DATE);
 
         IF v_cur IS NULL THEN
+          -- 休息日/节假日无排班（且无处理前班次快照）：正常无需切割班次，标记 SUCCESS 避免告警噪音
+          IF r.SHIFT_BEFORE IS NULL THEN
+            DECLARE
+              v_dtype VARCHAR2(50);
+              v_ref_basis VARCHAR2(4000);
+            BEGIN
+              IF r.REF_DETAIL_ID IS NOT NULL THEN
+                BEGIN
+                  SELECT CALC_BASIS INTO v_ref_basis
+                    FROM LEAVE_DAILY_DETAIL
+                   WHERE DETAIL_ID = r.REF_DETAIL_ID;
+                EXCEPTION
+                  WHEN NO_DATA_FOUND THEN v_ref_basis := NULL;
+                END;
+              END IF;
+              BEGIN
+                SELECT MAX(DTYPE) INTO v_dtype
+                  FROM vivo_calendardtm
+                 WHERE TRUNC(CALENDARDTM) = TRUNC(r.LEAVE_DATE);
+              EXCEPTION
+                WHEN OTHERS THEN v_dtype := NULL;
+              END;
+              IF UPPER(NVL(v_dtype, 'Work')) IN ('REST', 'HOLIDAY')
+                 OR INSTR(NVL(v_ref_basis, ''), '"date_type":"Rest"') > 0
+                 OR INSTR(NVL(v_ref_basis, ''), '"date_type":"Holiday"') > 0
+                 OR INSTR(NVL(r.KRONOS_PAYCODE, ''), '休息日') > 0
+                 OR INSTR(NVL(r.KRONOS_PAYCODE, ''), '节假日') > 0 THEN
+                v_skip := v_skip + 1;
+                UPDATE LEAVE_DAILY_DETAIL
+                   SET SHIFT_AFTER = 'SKIP:休息日无排班',
+                       EXCEPTION_FLAG = 'N',
+                       EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                         '休息日/节假日无排班且无原班快照,无需切割班次(正常跳过)', 1, 4000),
+                       STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
+                       M3_TARGET_TIME = NULL,
+                       UPDATED_TIME = SYSDATE
+                 WHERE DETAIL_ID = r.DETAIL_ID;
+                pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
+                        '休息日/节假日无排班,跳过班次切割',
+                        'emp=' || r.EMPLOYEE_NO || ' dtype=' || NVL(v_dtype, 'NULL') ||
+                        ' paycode=' || NVL(r.KRONOS_PAYCODE, 'NULL'));
+                CONTINUE;
+              END IF;
+            END;
+          END IF;
+
           -- 74号：90天前历史明细不直接转人工，进「等待重算」队列，
           --   由 sp_recalc_wait 在后续批次检测到排班补上后自动重挂重算。
           -- 🔒 安全边界：
