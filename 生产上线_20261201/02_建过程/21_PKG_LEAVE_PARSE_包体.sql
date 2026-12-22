@@ -1186,7 +1186,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
   -- sp_stage_to_raw 实现:见包头注释(M1 Connect 方案,替代 sp_load_raw)
   -- 2026-12-22 升级(支持 BPM「一单多人 / 同人多假种」及修改单删人自动取消):
   --   1. DOC_NO 统一按「FBPMDOCSN#APPLYER_NUMBER#LEAVE_TYPE_BPM」拆分为人×假种独立键
-  --      (同快照内同人同假种多段再拼 #MMDD),原 BPM 单号存入 MAP_DOC_NO;
+  --      (同快照内同人同假种多段再拼 #MMDDHH24MI),原 BPM 单号存入 MAP_DOC_NO;
   --   2. 修改单(PUSHNODE IN ('2','3') AND ISVALID='Y')按全量快照语义处理:
   --      · 新增人员(无历史有效版)自动降级为 ADD,不再误报无上版本;
   --      · 未变更人员(假种/起止/时长/槽位全一致)直接跳过,避免无谓删卡重写;
@@ -1270,7 +1270,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
 
         IF r.same_key_cnt > 1 AND v_start IS NOT NULL THEN
           v_doc_no := SUBSTR(v_bpm_doc || '#' || v_emp_no || '#' ||
-                             SUBSTR(v_lt_key, 1, 14) || '#' || TO_CHAR(v_start, 'MMDD'), 1, 64);
+                             SUBSTR(v_lt_key, 1, 10) || '#' || TO_CHAR(v_start, 'MMDDHH24MI'), 1, 64);
         ELSE
           v_doc_no := SUBSTR(v_bpm_doc || '#' || v_emp_no || '#' || v_lt_key, 1, 64);
         END IF;
