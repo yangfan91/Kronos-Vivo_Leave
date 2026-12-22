@@ -381,6 +381,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     --            全部判成 NO_TIME_MATCH 转人工,所以兜底层是**载重**的,不能删。
     C_TOL_EXACT_SEC    CONSTANT NUMBER := 60;
     C_TOL_FALLBACK_SEC CONSTANT NUMBER := 3600;
+    -- 2026-12-21: 远期未来日期(跨考勤周期)付码落入 VP_PAYCODEEDITSCHD 尚未汇总进 VP_TOTALS
+    v_schd_cnt NUMBER := 0;
+    v_schd_sec NUMBER := 0;
+    v_schd_dt  DATE;
   BEGIN
     -- 注意:OUT 参数不能在这里赋初值——会把它当作"参数默认值表达式"解析,
     -- 而默认值表达式中不能调用尚未声明的私有函数(PLS-00313)。改为调用方保证。
@@ -407,6 +411,39 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                AND t.PAYCODENAME = v_vpay) i;
 
     IF v_cnt = 0 THEN
+      -- 2026-12-21 修复: 跨考勤周期/远期未来日期的 SchedulePayCodeEdit 仅在
+      -- VP_PAYCODEEDITSCHD 中存在、尚未汇总进 VP_TOTALS; 兜底定位排班付码,避免误判 NOT_FOUND。
+      BEGIN
+        SELECT COUNT(*),
+               NVL(SUM(s.PCETIMEINSECONDS), 0),
+               MIN(s.SHIFTSTARTDATE)
+          INTO v_schd_cnt, v_schd_sec, v_schd_dt
+          FROM vp_paycodeeditschd s
+         WHERE s.PERSONNUM = p_employee_no
+           AND s.SHIFTSTARTDATE >= TRUNC(p_leave_date)
+           AND s.SHIFTSTARTDATE <  TRUNC(p_leave_date) + 1
+           AND s.PAYCODENAME IN (p_wpay, v_vpay);
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_schd_cnt := 0;
+      END;
+
+      IF v_schd_cnt > 0 THEN
+        p_wftid    := 'SCHD';
+        p_itemid   := TO_CHAR(v_schd_cnt);
+        p_time     := CASE
+                        WHEN v_schd_dt IS NOT NULL AND TO_CHAR(v_schd_dt, 'HH24:MI') <> '00:00'
+                          THEN TO_CHAR(v_schd_dt, 'HH24:MI')
+                        WHEN p_act_start IS NOT NULL
+                          THEN TO_CHAR(p_act_start, 'HH24:MI')
+                        ELSE '00:00'
+                      END;
+        p_base_ids := 'SCHD:' || TO_CHAR(v_schd_cnt);
+        p_base_sum := v_schd_sec;
+        p_state    := 'OK';
+        RETURN;
+      END IF;
+
       p_state := 'NOT_FOUND';
       RETURN;
     END IF;
@@ -614,8 +651,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     v_target_in_base BOOLEAN;
     v_target_cnt NUMBER := 0;
     v_target_wft VARCHAR2(100);
-    v_new_cnt  NUMBER := 0;
-    v_now_sum  NUMBER := 0;
+    v_new_cnt       NUMBER := 0;
+    v_now_sum       NUMBER := 0;
+    v_schd_base_cnt NUMBER := 0;
+    v_schd_now_cnt  NUMBER := 0;
+    v_schd_now_sec  NUMBER := 0;
   BEGIN
     p_ok         := FALSE;
     p_can_retry  := FALSE;
@@ -626,6 +666,54 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       p_ok     := FALSE;
       p_reason := '未定位到本次待撤销的付码发生,无法核对删除结果,转人工';
       p_verify := 'M3V=NO_TARGET';
+      UPDATE LEAVE_DAILY_DETAIL
+         SET M3_VERIFY_RESULT = SUBSTR(p_verify || ';' || p_reason, 1, 500)
+       WHERE DETAIL_ID = p_detail_id;
+      RETURN;
+    END IF;
+
+    -- 2026-12-21 修复: 远期未来日期(跨考勤周期)删除走 VP_PAYCODEEDITSCHD 兜底核对
+    IF p_target_ids LIKE 'SCHD%' THEN
+      v_schd_base_cnt := TO_NUMBER(NVL(NULLIF(REGEXP_SUBSTR(p_target_ids, '[^/]+', 1, 2), ''), '1'));
+      BEGIN
+        SELECT COUNT(*), NVL(SUM(s.PCETIMEINSECONDS), 0)
+          INTO v_schd_now_cnt, v_schd_now_sec
+          FROM vp_paycodeeditschd s
+         WHERE s.PERSONNUM = p_employee_no
+           AND s.SHIFTSTARTDATE >= TRUNC(p_leave_date)
+           AND s.SHIFTSTARTDATE <  TRUNC(p_leave_date) + 1
+           AND s.PAYCODENAME IN (p_wpay, v_vpay);
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_schd_now_cnt := -1;
+          v_schd_now_sec := 0;
+      END;
+
+      p_verify := 'M3V=SCHED_FALLBACK(VP_PAYCODEEDITSCHD);VPAY=' || NVL(v_vpay, 'NULL') ||
+                  ';BASE_CNT=' || v_schd_base_cnt ||
+                  ';BASE_SUM_SEC=' || NVL(p_base_sum, 0) ||
+                  ';NOW_CNT=' || v_schd_now_cnt ||
+                  ';NOW_SUM_SEC=' || v_schd_now_sec ||
+                  ';EXPECT_SEC=' || v_expect;
+
+      IF v_schd_now_cnt = 0
+         OR (v_schd_now_cnt > 0
+             AND v_schd_now_cnt < v_schd_base_cnt
+             AND ABS(v_schd_now_sec - GREATEST(NVL(p_base_sum, 0) - v_expect, 0)) <= 60) THEN
+        p_ok     := TRUE;
+        p_reason := '远期排班付码已撤销(VP_PAYCODEEDITSCHD):' ||
+                    ROUND(NVL(p_base_sum, 0) / 3600, 2) || 'h → ' ||
+                    ROUND(v_schd_now_sec / 3600, 2) || 'h';
+      ELSIF v_schd_now_cnt >= v_schd_base_cnt THEN
+        p_can_retry := TRUE;
+        p_reason := '远期排班付码仍在 VP_PAYCODEEDITSCHD(当前 ' || v_schd_now_cnt ||
+                    ' 条/' || ROUND(v_schd_now_sec / 3600, 2) || 'h),判定未删除';
+      ELSE
+        p_reason := '远期排班付码删除后合计不符:当前 ' ||
+                    ROUND(v_schd_now_sec / 3600, 2) || 'h,期望 ' ||
+                    ROUND(GREATEST(NVL(p_base_sum, 0) - v_expect, 0) / 3600, 2) || 'h';
+      END IF;
+
       UPDATE LEAVE_DAILY_DETAIL
          SET M3_VERIFY_RESULT = SUBSTR(p_verify || ';' || p_reason, 1, 500)
        WHERE DETAIL_ID = p_detail_id;
