@@ -113,6 +113,26 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
           RETURN;
       END;
 
+      -- 2026-12-22 修复: 与 M5(pr_verify_m5) 同口径, vp_totals 无记录时兜底查
+      -- VP_PAYCODEEDITSCHD(远期/跨周期/未汇总进 vp_totals 的排班付码),避免 M7 误把
+      -- M5 已成功核对的明细覆写为 FAILED。
+      IF v_cnt = 0 THEN
+        BEGIN
+          EXECUTE IMMEDIATE
+            'SELECT COUNT(*), NVL(SUM(s.PCETIMEINSECONDS), 0) ' ||
+            '  FROM vp_paycodeeditschd s ' ||
+            ' WHERE s.PERSONNUM = :1 ' ||
+            '   AND s.SHIFTSTARTDATE >= TRUNC(:2) ' ||
+            '   AND s.SHIFTSTARTDATE <  TRUNC(:2) + 1 ' ||
+            '   AND s.PAYCODENAME = :3'
+            INTO v_cnt, v_sum_sec
+            USING v_d.EMPLOYEE_NO, v_d.LEAVE_DATE, v_d.LEAVE_DATE, v_vpay;
+        EXCEPTION
+          WHEN OTHERS THEN
+            v_cnt := 0;
+        END;
+      END IF;
+
       p_actual_state := 'NORMAL';
       IF v_cnt = 0 THEN
         p_actual_done := FALSE;
@@ -136,19 +156,36 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
         p_actual_state := 'NOT_VERIFIABLE';
         RETURN;
       END IF;
-      BEGIN
-        EXECUTE IMMEDIATE
-          'SELECT COUNT(*) FROM vp_totals t ' ||
-          ' WHERE TO_CHAR(t.WFCTOTALID) = :1 ' ||
-          '   AND t.PERSONNUM = :2 ' ||
-          '   AND TRUNC(t.APPLYDATE) = TRUNC(:3)'
-          INTO v_cnt
-          USING v_target_wft, v_d.EMPLOYEE_NO, v_d.LEAVE_DATE;
-      EXCEPTION
-        WHEN OTHERS THEN
-          p_actual_state := 'NOT_VERIFIABLE';
-          RETURN;
-      END;
+      IF v_target_wft = 'SCHD' THEN
+        BEGIN
+          EXECUTE IMMEDIATE
+            'SELECT COUNT(*) FROM vp_paycodeeditschd s ' ||
+            ' WHERE s.PERSONNUM = :1 ' ||
+            '   AND s.SHIFTSTARTDATE >= TRUNC(:2) ' ||
+            '   AND s.SHIFTSTARTDATE <  TRUNC(:2) + 1 ' ||
+            '   AND s.PAYCODENAME = :3'
+            INTO v_cnt
+            USING v_d.EMPLOYEE_NO, v_d.LEAVE_DATE, v_d.LEAVE_DATE, v_d.KRONOS_PAYCODE;
+        EXCEPTION
+          WHEN OTHERS THEN
+            p_actual_state := 'NOT_VERIFIABLE';
+            RETURN;
+        END;
+      ELSE
+        BEGIN
+          EXECUTE IMMEDIATE
+            'SELECT COUNT(*) FROM vp_totals t ' ||
+            ' WHERE TO_CHAR(t.WFCTOTALID) = :1 ' ||
+            '   AND t.PERSONNUM = :2 ' ||
+            '   AND TRUNC(t.APPLYDATE) = TRUNC(:3)'
+            INTO v_cnt
+            USING v_target_wft, v_d.EMPLOYEE_NO, v_d.LEAVE_DATE;
+        EXCEPTION
+          WHEN OTHERS THEN
+            p_actual_state := 'NOT_VERIFIABLE';
+            RETURN;
+        END;
+      END IF;
       p_actual_state := 'NORMAL';
       p_actual_done  := (v_cnt = 0);
 
