@@ -84,6 +84,7 @@ BEGIN
     add_col('M5_BASELINE_TIME', 'NUMBER(12)');
     add_col('M5_VERIFY_RESULT', 'VARCHAR2(500)');
 END;
+/
 
 
 -- ############################################################################
