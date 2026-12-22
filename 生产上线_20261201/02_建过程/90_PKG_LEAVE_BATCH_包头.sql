@@ -59,4 +59,3 @@ CREATE OR REPLACE PACKAGE pkg_leave_batch IS
 
 END pkg_leave_batch;
 /
-SHOW ERRORS
