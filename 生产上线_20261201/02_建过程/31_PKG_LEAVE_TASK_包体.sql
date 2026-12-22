@@ -1643,13 +1643,24 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
            AND DETAIL_ID  <> r.DETAIL_ID
            -- 2026-11-19:与 sp_delete_paycode 的 v_busy 同口径,排除同单据。
            --   同一修改单的取消侧/新增侧是同一业务链有序对,不互为并发任务。
+           -- 2026-12-21 修复双向死锁:同人同日存在多笔不同 DOC_NO 任务(如同单双假别
+           --   拆成的 #AL 与 #TeamBuilding)时,按全序串行破除互卡:
+           --   1) 任意未完成的 CANCEL_PAYCODE 优先于 WRITE_PAYCODE;
+           --   2) 同为 WRITE_PAYCODE 时仅更早的明细(DETAIL_ID < r.DETAIL_ID)阻断后者。
            AND NVL(DOC_NO, '~') <> NVL(r.DOC_NO, '~')
            AND EXCEPTION_FLAG = 'N'
-           AND TASK_TYPE IN (PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE,
-                             PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE)
-           AND STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
-                          PKG_LEAVE_CONST.C_STATUS_PROCESSING,
-                          PKG_LEAVE_CONST.C_STATUS_RETRY);
+           AND (
+                (TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                 AND STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
+                                PKG_LEAVE_CONST.C_STATUS_PROCESSING,
+                                PKG_LEAVE_CONST.C_STATUS_RETRY))
+                OR
+                (TASK_TYPE = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
+                 AND STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
+                                PKG_LEAVE_CONST.C_STATUS_PROCESSING,
+                                PKG_LEAVE_CONST.C_STATUS_RETRY)
+                 AND DETAIL_ID < r.DETAIL_ID)
+               );
         IF v_same_day_open > 0 THEN
           UPDATE LEAVE_DAILY_DETAIL
              SET STATUS = PKG_LEAVE_CONST.C_STATUS_PENDING,
@@ -1861,18 +1872,25 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
          WHERE EMPLOYEE_NO = r.EMPLOYEE_NO
            AND LEAVE_DATE  = r.LEAVE_DATE
            AND DETAIL_ID  <> r.DETAIL_ID
-           -- 2026-11-19 修复同日修改单死锁:同一修改单的取消侧(ORDER=1)与新增侧
-           --   (ORDER=2)是同一条业务链上的有序对,先后由 Step 顺序 + 需求6.2 闸门
-           --   保证,不能互为"未完成并发任务"互相卡住(否则 S06 看到新增侧 PENDING
-           --   就跳过取消侧,sp_claim('M5') 又因取消侧未 SUCCESS 拒领新增侧,双向死锁)。
-           --   跨单据(真正两个独立申请)的同人同日串行保护保持不变。
+           -- 2026-11-19 修复同日修改单死锁:排除同单据。
+           -- 2026-12-21 修复同人同日双假别/跨单据取消双向死锁:
+           --   原条件把其他单据的 PENDING 也计入 v_busy,导致两条 PENDING 取消互卡永不执行。
+           --   改为有向全序串行:
+           --   1) 已有在途 PROCESSING 的写/删任务必须等其完成;
+           --   2) 待执行的取消仅被更早的待执行取消(DETAIL_ID < r.DETAIL_ID)阻断;
+           --   3) 待执行的 WRITE_PAYCODE 不阻断 CANCEL_PAYCODE(先删后写)。
            AND NVL(DOC_NO, '~') <> NVL(r.DOC_NO, '~')
            AND EXCEPTION_FLAG = 'N'
-           AND TASK_TYPE IN (PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE,
-                             PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE)
-           AND STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
-                          PKG_LEAVE_CONST.C_STATUS_PROCESSING,
-                          PKG_LEAVE_CONST.C_STATUS_RETRY);
+           AND (
+                (TASK_TYPE IN (PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE,
+                               PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE)
+                 AND STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING)
+                OR
+                (TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                 AND STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
+                                PKG_LEAVE_CONST.C_STATUS_RETRY)
+                 AND DETAIL_ID < r.DETAIL_ID)
+               );
         IF v_busy > 0 THEN
           pr_log(r.DETAIL_ID, C_STEP_M3, PKG_LEAVE_CONST.C_STATUS_PENDING,
                  p_batch_id, r.RETRY_COUNT,
