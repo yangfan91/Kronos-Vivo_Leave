@@ -862,11 +862,42 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       RETURN;
     END IF;
 
-    -- 需求3.2:跨天拆分为逐日明细;跨零点时段按自然日切分归属对应日期
+    -- 2026-12-22 修复跨零点单班次误拆:
+    --   若请假起止跨 1 个自然日(如 12-10 21:00 ~ 12-11 01:00),且起始日存在跨零点班次
+    --   完整覆盖该请假区间(shift_start <= APPLY_START 且 APPLY_END <= shift_end),
+    --   则整体归属起始日单条明细(不按零点切成两天,避免次日无班次报错)。
     v_day := TRUNC(p_tmp.APPLY_START);
-    WHILE v_day <= TRUNC(p_tmp.APPLY_END) LOOP
-      v_seg_start := GREATEST(p_tmp.APPLY_START, v_day);
-      v_seg_end   := LEAST(p_tmp.APPLY_END, v_day + 1 - 1 / 86400);
+    DECLARE
+      v_loop_end     DATE := TRUNC(p_tmp.APPLY_END);
+      v_cross_single BOOLEAN := FALSE;
+    BEGIN
+      IF TRUNC(p_tmp.APPLY_END) = TRUNC(p_tmp.APPLY_START) + 1 THEN
+        pr_shift_context(p_employee_no => p_tmp.EMPLOYEE_NO,
+                         p_leave_date  => v_day,
+                         p_need_break  => FALSE,
+                         p_ctx         => v_shift,
+                         p_error       => v_shift_error,
+                         p_doc_no      => p_tmp.DOC_NO,
+                         p_doc_version => p_tmp.DOC_VERSION);
+        IF v_shift_error IS NULL
+           AND v_shift.shift_start IS NOT NULL
+           AND v_shift.shift_end   IS NOT NULL
+           AND TRUNC(v_shift.shift_end) > TRUNC(v_shift.shift_start)
+           AND p_tmp.APPLY_START >= v_shift.shift_start - 1 / 1440
+           AND p_tmp.APPLY_END   <= v_shift.shift_end   + 1 / 1440 THEN
+          v_loop_end     := v_day;
+          v_cross_single := TRUE;
+        END IF;
+      END IF;
+
+    WHILE v_day <= v_loop_end LOOP
+      IF v_cross_single THEN
+        v_seg_start := p_tmp.APPLY_START;
+        v_seg_end   := p_tmp.APPLY_END;
+      ELSE
+        v_seg_start := GREATEST(p_tmp.APPLY_START, v_day);
+        v_seg_end   := LEAST(p_tmp.APPLY_END, v_day + 1 - 1 / 86400);
+      END IF;
 
       IF v_seg_start <= v_seg_end THEN
         -- 需求3.11:单日时长 = 申请时长 / 天数;按天申请 ×8 小时,按小时申请直接取小时数
@@ -875,7 +906,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         ELSE
           v_total_hours := NVL(p_tmp.APPLY_DURATION, 0);
         END IF;
-        v_days      := TRUNC(p_tmp.APPLY_END) - TRUNC(p_tmp.APPLY_START) + 1;
+        v_days      := v_loop_end - TRUNC(p_tmp.APPLY_START) + 1;
         v_day_hours := v_total_hours / v_days;
 
         -- 需求3.4:超过 MAX_HOURS 封顶
@@ -1025,6 +1056,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       END IF;
       v_day := v_day + 1;
     END LOOP;
+    END;
   END pr_gen_add_tasks;
 
   -- --------------------------------------------------------------------------

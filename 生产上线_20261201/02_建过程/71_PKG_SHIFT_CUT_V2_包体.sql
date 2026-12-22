@@ -347,11 +347,27 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
           CONTINUE;
         END IF;
 
-        -- ---------- 合并重叠区间 ----------
+        -- 2026-12-22 修复(同日「上午假+下午假」跨午休合并):
+        --   提前查本班午休段 [v_m1, v_m2];若两笔请假之间的空隙完全落在午休内
+        --   (如上午 08:15-12:15 + 下午 14:00-18:00,空隙 12:15-14:00 就是午休),
+        --   则自动桥接午休合并为连续全天段,不再误判为 MANUAL:多段请假(2)。
+        v_m1 := NULL;
+        v_m2 := NULL;
+        IF G_USE_MEAL THEN
+          pr_meal_span(r.EMPLOYEE_NO, r.LEAVE_DATE, TRIM(r.SHIFT_BEFORE), v_lo, v_hi, v_m1, v_m2);
+          IF v_m1 IS NULL THEN
+            v_m1 := TRUNC(r.LEAVE_DATE) + 12 / 24;   -- 兜底 12:00-14:00
+            v_m2 := v_m1 + 2 / 24;
+          END IF;
+        END IF;
+
+        -- ---------- 合并重叠区间(含纯午休桥接) ----------
         FOR j IN 1 .. v_fr.COUNT LOOP
           IF NOT v_have THEN
             v_cs := v_fr(j); v_ce := v_to(j); v_have := TRUE;
-          ELSIF v_fr(j) <= v_ce THEN
+          ELSIF v_fr(j) <= v_ce
+             OR (G_USE_MEAL AND v_m1 IS NOT NULL AND v_m2 IS NOT NULL
+                 AND v_ce >= v_m1 - 1 / 1440 AND v_fr(j) <= v_m2 + 1 / 1440) THEN
             IF v_to(j) > v_ce THEN v_ce := v_to(j); END IF;
           ELSE
             v_ms.EXTEND; v_ms(v_ms.COUNT) := v_cs;
@@ -412,13 +428,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         v_hours := ROUND((v_ae(1) - v_as(1)) * 24, 2);
         v_full  := (v_as(1) <= v_lo AND v_ae(1) >= v_hi);
 
-        -- 可选：按旧接口口径扩到用餐边界（G_USE_MEAL=TRUE 才生效）
-        IF G_USE_MEAL THEN
-          pr_meal_span(r.EMPLOYEE_NO, r.LEAVE_DATE, TRIM(r.SHIFT_BEFORE), v_lo, v_hi, v_m1, v_m2);
-          IF v_m1 IS NULL THEN
-            v_m1 := TRUNC(r.LEAVE_DATE) + 12 / 24;   -- 兜底 12:00-14:00
-            v_m2 := v_m1 + 2 / 24;
-          END IF;
+        -- 可选：按旧接口口径扩到用餐边界（G_USE_MEAL=TRUE 才生效，v_m1/v_m2 已在上方查好）
+        IF G_USE_MEAL AND v_m1 IS NOT NULL AND v_m2 IS NOT NULL THEN
           -- 仅当请假边界紧贴午休段时才把午休一并隐藏（避免 2 小时短假误吞午休）
           IF v_as(1) <= v_lo AND v_ae(1) >= v_m1 AND v_ae(1) <= v_m2 THEN
             v_start := TO_CHAR(v_lo, 'HH24:MI');           -- 上半天：隐藏到用餐结束(剩下午班次)

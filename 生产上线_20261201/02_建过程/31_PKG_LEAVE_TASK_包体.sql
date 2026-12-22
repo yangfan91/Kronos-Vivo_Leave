@@ -381,6 +381,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     --            全部判成 NO_TIME_MATCH 转人工,所以兜底层是**载重**的,不能删。
     C_TOL_EXACT_SEC    CONSTANT NUMBER := 60;
     C_TOL_FALLBACK_SEC CONSTANT NUMBER := 3600;
+    -- 2026-12-21: 远期未来日期(跨考勤周期)付码落入 VP_PAYCODEEDITSCHD 尚未汇总进 VP_TOTALS
+    v_schd_cnt NUMBER := 0;
+    v_schd_sec NUMBER := 0;
+    v_schd_dt  DATE;
   BEGIN
     -- 注意:OUT 参数不能在这里赋初值——会把它当作"参数默认值表达式"解析,
     -- 而默认值表达式中不能调用尚未声明的私有函数(PLS-00313)。改为调用方保证。
@@ -407,6 +411,39 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                AND t.PAYCODENAME = v_vpay) i;
 
     IF v_cnt = 0 THEN
+      -- 2026-12-21 修复: 跨考勤周期/远期未来日期的 SchedulePayCodeEdit 仅在
+      -- VP_PAYCODEEDITSCHD 中存在、尚未汇总进 VP_TOTALS; 兜底定位排班付码,避免误判 NOT_FOUND。
+      BEGIN
+        SELECT COUNT(*),
+               NVL(SUM(s.PCETIMEINSECONDS), 0),
+               MIN(s.SHIFTSTARTDATE)
+          INTO v_schd_cnt, v_schd_sec, v_schd_dt
+          FROM vp_paycodeeditschd s
+         WHERE s.PERSONNUM = p_employee_no
+           AND s.SHIFTSTARTDATE >= TRUNC(p_leave_date)
+           AND s.SHIFTSTARTDATE <  TRUNC(p_leave_date) + 1
+           AND s.PAYCODENAME IN (p_wpay, v_vpay);
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_schd_cnt := 0;
+      END;
+
+      IF v_schd_cnt > 0 THEN
+        p_wftid    := 'SCHD';
+        p_itemid   := TO_CHAR(v_schd_cnt);
+        p_time     := CASE
+                        WHEN v_schd_dt IS NOT NULL AND TO_CHAR(v_schd_dt, 'HH24:MI') <> '00:00'
+                          THEN TO_CHAR(v_schd_dt, 'HH24:MI')
+                        WHEN p_act_start IS NOT NULL
+                          THEN TO_CHAR(p_act_start, 'HH24:MI')
+                        ELSE '00:00'
+                      END;
+        p_base_ids := 'SCHD:' || TO_CHAR(v_schd_cnt);
+        p_base_sum := v_schd_sec;
+        p_state    := 'OK';
+        RETURN;
+      END IF;
+
       p_state := 'NOT_FOUND';
       RETURN;
     END IF;
@@ -614,8 +651,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     v_target_in_base BOOLEAN;
     v_target_cnt NUMBER := 0;
     v_target_wft VARCHAR2(100);
-    v_new_cnt  NUMBER := 0;
-    v_now_sum  NUMBER := 0;
+    v_new_cnt       NUMBER := 0;
+    v_now_sum       NUMBER := 0;
+    v_schd_base_cnt NUMBER := 0;
+    v_schd_now_cnt  NUMBER := 0;
+    v_schd_now_sec  NUMBER := 0;
   BEGIN
     p_ok         := FALSE;
     p_can_retry  := FALSE;
@@ -626,6 +666,54 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       p_ok     := FALSE;
       p_reason := '未定位到本次待撤销的付码发生,无法核对删除结果,转人工';
       p_verify := 'M3V=NO_TARGET';
+      UPDATE LEAVE_DAILY_DETAIL
+         SET M3_VERIFY_RESULT = SUBSTR(p_verify || ';' || p_reason, 1, 500)
+       WHERE DETAIL_ID = p_detail_id;
+      RETURN;
+    END IF;
+
+    -- 2026-12-21 修复: 远期未来日期(跨考勤周期)删除走 VP_PAYCODEEDITSCHD 兜底核对
+    IF p_target_ids LIKE 'SCHD%' THEN
+      v_schd_base_cnt := TO_NUMBER(NVL(NULLIF(REGEXP_SUBSTR(p_target_ids, '[^/]+', 1, 2), ''), '1'));
+      BEGIN
+        SELECT COUNT(*), NVL(SUM(s.PCETIMEINSECONDS), 0)
+          INTO v_schd_now_cnt, v_schd_now_sec
+          FROM vp_paycodeeditschd s
+         WHERE s.PERSONNUM = p_employee_no
+           AND s.SHIFTSTARTDATE >= TRUNC(p_leave_date)
+           AND s.SHIFTSTARTDATE <  TRUNC(p_leave_date) + 1
+           AND s.PAYCODENAME IN (p_wpay, v_vpay);
+      EXCEPTION
+        WHEN OTHERS THEN
+          v_schd_now_cnt := -1;
+          v_schd_now_sec := 0;
+      END;
+
+      p_verify := 'M3V=SCHED_FALLBACK(VP_PAYCODEEDITSCHD);VPAY=' || NVL(v_vpay, 'NULL') ||
+                  ';BASE_CNT=' || v_schd_base_cnt ||
+                  ';BASE_SUM_SEC=' || NVL(p_base_sum, 0) ||
+                  ';NOW_CNT=' || v_schd_now_cnt ||
+                  ';NOW_SUM_SEC=' || v_schd_now_sec ||
+                  ';EXPECT_SEC=' || v_expect;
+
+      IF v_schd_now_cnt = 0
+         OR (v_schd_now_cnt > 0
+             AND v_schd_now_cnt < v_schd_base_cnt
+             AND ABS(v_schd_now_sec - GREATEST(NVL(p_base_sum, 0) - v_expect, 0)) <= 60) THEN
+        p_ok     := TRUE;
+        p_reason := '远期排班付码已撤销(VP_PAYCODEEDITSCHD):' ||
+                    ROUND(NVL(p_base_sum, 0) / 3600, 2) || 'h → ' ||
+                    ROUND(v_schd_now_sec / 3600, 2) || 'h';
+      ELSIF v_schd_now_cnt >= v_schd_base_cnt THEN
+        p_can_retry := TRUE;
+        p_reason := '远期排班付码仍在 VP_PAYCODEEDITSCHD(当前 ' || v_schd_now_cnt ||
+                    ' 条/' || ROUND(v_schd_now_sec / 3600, 2) || 'h),判定未删除';
+      ELSE
+        p_reason := '远期排班付码删除后合计不符:当前 ' ||
+                    ROUND(v_schd_now_sec / 3600, 2) || 'h,期望 ' ||
+                    ROUND(GREATEST(NVL(p_base_sum, 0) - v_expect, 0) / 3600, 2) || 'h';
+      END IF;
+
       UPDATE LEAVE_DAILY_DETAIL
          SET M3_VERIFY_RESULT = SUBSTR(p_verify || ';' || p_reason, 1, 500)
        WHERE DETAIL_ID = p_detail_id;
@@ -1555,13 +1643,24 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
            AND DETAIL_ID  <> r.DETAIL_ID
            -- 2026-11-19:与 sp_delete_paycode 的 v_busy 同口径,排除同单据。
            --   同一修改单的取消侧/新增侧是同一业务链有序对,不互为并发任务。
+           -- 2026-12-21 修复双向死锁:同人同日存在多笔不同 DOC_NO 任务(如同单双假别
+           --   拆成的 #AL 与 #TeamBuilding)时,按全序串行破除互卡:
+           --   1) 任意未完成的 CANCEL_PAYCODE 优先于 WRITE_PAYCODE;
+           --   2) 同为 WRITE_PAYCODE 时仅更早的明细(DETAIL_ID < r.DETAIL_ID)阻断后者。
            AND NVL(DOC_NO, '~') <> NVL(r.DOC_NO, '~')
            AND EXCEPTION_FLAG = 'N'
-           AND TASK_TYPE IN (PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE,
-                             PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE)
-           AND STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
-                          PKG_LEAVE_CONST.C_STATUS_PROCESSING,
-                          PKG_LEAVE_CONST.C_STATUS_RETRY);
+           AND (
+                (TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                 AND STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
+                                PKG_LEAVE_CONST.C_STATUS_PROCESSING,
+                                PKG_LEAVE_CONST.C_STATUS_RETRY))
+                OR
+                (TASK_TYPE = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
+                 AND STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
+                                PKG_LEAVE_CONST.C_STATUS_PROCESSING,
+                                PKG_LEAVE_CONST.C_STATUS_RETRY)
+                 AND DETAIL_ID < r.DETAIL_ID)
+               );
         IF v_same_day_open > 0 THEN
           UPDATE LEAVE_DAILY_DETAIL
              SET STATUS = PKG_LEAVE_CONST.C_STATUS_PENDING,
@@ -1773,18 +1872,25 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
          WHERE EMPLOYEE_NO = r.EMPLOYEE_NO
            AND LEAVE_DATE  = r.LEAVE_DATE
            AND DETAIL_ID  <> r.DETAIL_ID
-           -- 2026-11-19 修复同日修改单死锁:同一修改单的取消侧(ORDER=1)与新增侧
-           --   (ORDER=2)是同一条业务链上的有序对,先后由 Step 顺序 + 需求6.2 闸门
-           --   保证,不能互为"未完成并发任务"互相卡住(否则 S06 看到新增侧 PENDING
-           --   就跳过取消侧,sp_claim('M5') 又因取消侧未 SUCCESS 拒领新增侧,双向死锁)。
-           --   跨单据(真正两个独立申请)的同人同日串行保护保持不变。
+           -- 2026-11-19 修复同日修改单死锁:排除同单据。
+           -- 2026-12-21 修复同人同日双假别/跨单据取消双向死锁:
+           --   原条件把其他单据的 PENDING 也计入 v_busy,导致两条 PENDING 取消互卡永不执行。
+           --   改为有向全序串行:
+           --   1) 已有在途 PROCESSING 的写/删任务必须等其完成;
+           --   2) 待执行的取消仅被更早的待执行取消(DETAIL_ID < r.DETAIL_ID)阻断;
+           --   3) 待执行的 WRITE_PAYCODE 不阻断 CANCEL_PAYCODE(先删后写)。
            AND NVL(DOC_NO, '~') <> NVL(r.DOC_NO, '~')
            AND EXCEPTION_FLAG = 'N'
-           AND TASK_TYPE IN (PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE,
-                             PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE)
-           AND STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
-                          PKG_LEAVE_CONST.C_STATUS_PROCESSING,
-                          PKG_LEAVE_CONST.C_STATUS_RETRY);
+           AND (
+                (TASK_TYPE IN (PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE,
+                               PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE)
+                 AND STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING)
+                OR
+                (TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                 AND STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
+                                PKG_LEAVE_CONST.C_STATUS_RETRY)
+                 AND DETAIL_ID < r.DETAIL_ID)
+               );
         IF v_busy > 0 THEN
           pr_log(r.DETAIL_ID, C_STEP_M3, PKG_LEAVE_CONST.C_STATUS_PENDING,
                  p_batch_id, r.RETRY_COUNT,

@@ -107,7 +107,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
        ORDER BY x.DETAIL_ID;
     v_gen     NUMBER := 0;
     v_reclaim NUMBER := 0;
+    v_dedup   NUMBER := 0;
     v_err     NUMBER := 0;
+    v_dup     NUMBER := 0;
   BEGIN
     -- 先复位本批已重挂的 RETRY 清空任务及对应 RESTORE_SHIFT，确保 S09C 能重新执行
     FOR r2 IN c_retry LOOP
@@ -144,6 +146,32 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
 
     FOR r IN c LOOP
       BEGIN
+        -- 2026-12-21 修复 Oracle 游标读一致性导致的同人同日重复清空：
+        -- CURSOR c 打开时看不到本循环前一次迭代刚插的 DELETE_CUT_SHIFT；
+        -- 同批同人同日有多条 RESTORE_SHIFT（如同单双假别整单撤销）时实时去重，
+        -- 仅插 1 条 DELETE_CUT_SHIFT + 保留 1 条 RESTORE_SHIFT 走 S10，其余合并收口。
+        SELECT COUNT(*) INTO v_dup
+          FROM LEAVE_DAILY_DETAIL x
+         WHERE x.BATCH_ID = p_batch_id
+           AND x.TASK_TYPE = C_TASK
+           AND x.EMPLOYEE_NO = r.EMPLOYEE_NO
+           AND TRUNC(x.LEAVE_DATE) = TRUNC(r.LEAVE_DATE);
+
+        IF v_dup > 0 THEN
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS         = 'SUCCESS',
+                 EXCEPTION_FLAG = 'N',
+                 SHIFT_AFTER    = CASE WHEN r.SHIFT_BEFORE IS NOT NULL
+                                       THEN 'ID:' || r.SHIFT_BEFORE || '(同日合并还原)'
+                                       ELSE SHIFT_AFTER END,
+                 UPDATED_TIME   = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, 'SUCCESS', p_batch_id,
+                  '同人同日已有清空与还原任务,本条合并收口(防S09C/S10重复执行)', 'DEDUP');
+          v_dedup := v_dedup + 1;
+          CONTINUE;
+        END IF;
+
         INSERT INTO LEAVE_DAILY_DETAIL
           (DETAIL_ID, BATCH_ID, DOC_NO, DOC_VERSION, EMPLOYEE_NO, LEAVE_DATE,
            TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE, REF_DETAIL_ID, SHIFT_BEFORE,
@@ -181,7 +209,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
       END;
     END LOOP;
     COMMIT;
-    RETURN 'CUTCLR-CLAIM:gen=' || v_gen || ' reclaim=' || v_reclaim || ' err=' || v_err;
+    RETURN 'CUTCLR-CLAIM:gen=' || v_gen || ' reclaim=' || v_reclaim || ' dedup=' || v_dedup || ' err=' || v_err;
   EXCEPTION
     WHEN OTHERS THEN
       ROLLBACK;
