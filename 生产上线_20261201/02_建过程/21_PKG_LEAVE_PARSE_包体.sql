@@ -594,6 +594,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     v_basis       VARCHAR2(4000);
     v_conflict    NUMBER;
     v_start_txt   VARCHAR2(5);
+    v_ts_shift    t_shift_ctx;
+    v_ts_sh_err   VARCHAR2(400);
   BEGIN
     -- 配置合法性:日最大时数配了但<=0 → 需求3.8 规则不匹配转人工
     IF p_max_hours IS NOT NULL AND p_max_hours <= 0 THEN
@@ -648,8 +650,25 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
                             '时间段假配置跳过非工作日(SKIP_HOLIDAY=Y),本日不生成',
                             p_calc_basis => v_basis);
       ELSE
+        -- 2026-12-22 修复时间段假(婚假/产假/丧假等)残班问题:
+        --   不因无班次阻断(仍保持 CHECK_SCHEDULE='N' 语义),但若员工当日存在真实排班
+        --   (如 08:15-18:00 或 07:50-19:50),将 ACT_START/ACT_END 对齐真实班次全段,
+        --   确保 M6 切班完整隐藏整班、不遗留 16:00-18:00 鬼影排班。
         v_act_start := v_day + v_start_sec / 86400;
         v_act_end   := v_act_start + v_hours / 24;
+        pr_shift_context(p_employee_no => p_tmp.EMPLOYEE_NO,
+                         p_leave_date  => v_day,
+                         p_need_break  => FALSE,
+                         p_ctx         => v_ts_shift,
+                         p_error       => v_ts_sh_err,
+                         p_doc_no      => p_tmp.DOC_NO,
+                         p_doc_version => p_tmp.DOC_VERSION);
+        IF v_ts_sh_err IS NULL
+           AND v_ts_shift.shift_start IS NOT NULL
+           AND v_ts_shift.shift_end   IS NOT NULL THEN
+          v_act_start := v_ts_shift.shift_start;
+          v_act_end   := v_ts_shift.shift_end;
+        END IF;
         v_paycode_day := pr_paycode_by_dtype(p_paycode, v_dtype);
 
         -- 时段冲突(同人同日已有 SUCCESS 付码明细且时段重叠)→ 需求3.8转人工
@@ -1340,6 +1359,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     v_prev_dur    NUMBER(8,2);
     v_prev_ss     VARCHAR2(2);
     v_prev_es     VARCHAR2(2);
+    v_prev_app    DATE;
 
     TYPE t_date_map IS TABLE OF DATE INDEX BY VARCHAR2(64);
     TYPE t_flag_map IS TABLE OF CHAR(1) INDEX BY VARCHAR2(200);
@@ -1415,16 +1435,17 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         -- 查询该人×假种的最新历史版本
         v_has_prev := FALSE;
         v_prev_ver := 0;
+        v_prev_app := NULL;
         BEGIN
           SELECT DOC_VERSION, OPERATION_TYPE, LEAVE_TYPE_BPM,
                  APPLY_START, APPLY_END, APPLY_DURATION,
-                 LEAVE_START_SLOT, LEAVE_END_SLOT
+                 LEAVE_START_SLOT, LEAVE_END_SLOT, APPROVE_TIME
             INTO v_prev_ver, v_prev_op, v_prev_lt,
                  v_prev_s, v_prev_e, v_prev_dur,
-                 v_prev_ss, v_prev_es
+                 v_prev_ss, v_prev_es, v_prev_app
             FROM (SELECT DOC_VERSION, OPERATION_TYPE, LEAVE_TYPE_BPM,
                          APPLY_START, APPLY_END, APPLY_DURATION,
-                         LEAVE_START_SLOT, LEAVE_END_SLOT
+                         LEAVE_START_SLOT, LEAVE_END_SLOT, APPROVE_TIME
                     FROM LEAVE_RAW_RECORD
                    WHERE DOC_NO = v_doc_no
                    ORDER BY DOC_VERSION DESC)
@@ -1435,6 +1456,21 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
             v_has_prev := FALSE;
             v_prev_ver := 0;
         END;
+
+        -- 2026-12-22 修复 S01 5天滚动重拉复活已取消修改单 Bug:
+        --   必须在 MODIFY->ADD 降级之前完成两道幂等闸门:
+        --   1) 同一 (DOC_NO, APPROVE_TIME) 无论曾落库为 ADD/MODIFY/CANCEL 均跳过;
+        --   2) 早于库内最新 APPROVE_TIME 的历史旧快照(如已取消单据的第2天修改快照)直接跳过。
+        SELECT COUNT(*) INTO v_dup
+          FROM LEAVE_RAW_RECORD
+         WHERE DOC_NO = v_doc_no
+           AND (APPROVE_TIME = v_app OR (APPROVE_TIME IS NULL AND v_app IS NULL));
+        IF v_dup > 0
+           OR (v_has_prev AND v_prev_app IS NOT NULL AND v_app IS NOT NULL AND v_app < v_prev_app) THEN
+          v_skip := v_skip + 1;
+          DELETE FROM BPM_LEAVE_STG WHERE ROWID = r.stg_rowid;
+          CONTINUE;
+        END IF;
 
         -- 修改单全量快照智能归一:
         --   1) 本人在历史中无有效记录(新加入或曾取消) -> 按 ADD 处理
@@ -1452,18 +1488,6 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
             DELETE FROM BPM_LEAVE_STG WHERE ROWID = r.stg_rowid;
             CONTINUE;
           END IF;
-        END IF;
-
-        -- 兼容 APPROVE_TIME 为 NULL 的三键幂等判重(DOC_NO 已包含工号与假种)
-        SELECT COUNT(*) INTO v_dup
-          FROM LEAVE_RAW_RECORD
-         WHERE DOC_NO         = v_doc_no
-           AND OPERATION_TYPE = v_op
-           AND (APPROVE_TIME = v_app OR (APPROVE_TIME IS NULL AND v_app IS NULL));
-        IF v_dup > 0 THEN
-          v_skip := v_skip + 1;
-          DELETE FROM BPM_LEAVE_STG WHERE ROWID = r.stg_rowid;
-          CONTINUE;
         END IF;
 
         v_version := v_prev_ver + 1;
