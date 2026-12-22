@@ -813,6 +813,19 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       RETURN;
     END IF;
 
+    -- 2026-12-22 脏数据拦截:起止时间倒挂或申请时长<=0/为空,不得静默丢弃或被 MIN_HOURS 抬升为 0.5h 误写付码
+    IF p_tmp.APPLY_START > p_tmp.APPLY_END THEN
+      pr_insert_exception(p_batch_id, p_tmp, TRUNC(p_tmp.APPLY_START),
+                          '申请起止时间倒挂(APPLY_START > APPLY_END),异常数据转人工(需求3.8)');
+      RETURN;
+    END IF;
+    IF p_tmp.APPLY_DURATION IS NULL OR p_tmp.APPLY_DURATION <= 0 THEN
+      pr_insert_exception(p_batch_id, p_tmp, TRUNC(p_tmp.APPLY_START),
+                          '申请时长无效(APPLY_DURATION=' || NVL(TO_CHAR(p_tmp.APPLY_DURATION), 'NULL') ||
+                          '),异常数据转人工(需求3.8)');
+      RETURN;
+    END IF;
+
     -- 需求3.3:员工存在性及工资规则(员工查不到 → 异常,不生成可执行任务)
     SELECT COUNT(*) INTO v_emp_cnt FROM vp_employeev42 WHERE personnum = p_tmp.EMPLOYEE_NO;
     IF v_emp_cnt = 0 THEN
