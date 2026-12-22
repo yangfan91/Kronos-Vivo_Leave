@@ -1212,18 +1212,55 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
         -- o.SHIFT_BEFORE 作 ORIG_SHIFT_BEFORE 的指认依据,而"取消前的班次"正是回写到
         -- 本行(取消明细)的这一列;不写 REF 则该指认恒为 NULL,"已在位但当天仍有已删
         -- 残留则改走插入"的补救分支永远不触发。
-        INSERT INTO LEAVE_DAILY_DETAIL
-            (DETAIL_ID, BATCH_ID, DOC_NO, DOC_VERSION, EMPLOYEE_NO, LEAVE_DATE,
-             TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE, REF_DETAIL_ID,
-             CALC_BASIS, SHIFT_BEFORE, STATUS)
-        VALUES
-            (SEQ_LEAVE_DAILY_DETAIL.NEXTVAL, v_d.BATCH_ID, v_d.DOC_NO, v_d.DOC_VERSION,
-             v_d.EMPLOYEE_NO, v_d.LEAVE_DATE,
-             PKG_LEAVE_CONST.C_TASK_RESTORE_SHIFT, v_d.ACTION_ORDER, v_d.KRONOS_PAYCODE,
-             v_d.DETAIL_ID,
-             '{"derive":"CANCEL_PAYCODE成功派生班次还原任务(需求5)","src_detail":' || v_d.DETAIL_ID || '}',
-             v_shift_snapshot,
-             PKG_LEAVE_CONST.C_STATUS_PENDING);
+        -- 2026-12-22 修复: 休息日/节假日无原班次快照(v_shift_snapshot IS NULL)时,
+        -- 无需 M4 还原班次,直接落 STATUS='SUCCESS' + SHIFT_AFTER='SKIP:休息日无排班',
+        -- 避免进 RETRY 循环或阻断修改单的新增写入。
+        DECLARE
+          v_rest_skip BOOLEAN := FALSE;
+          v_cal_dtype VARCHAR2(50);
+        BEGIN
+          IF v_shift_snapshot IS NULL THEN
+            BEGIN
+              SELECT MAX(DTYPE) INTO v_cal_dtype
+                FROM vivo_calendardtm
+               WHERE TRUNC(CALENDARDTM) = TRUNC(v_d.LEAVE_DATE);
+            EXCEPTION
+              WHEN OTHERS THEN v_cal_dtype := NULL;
+            END;
+            IF UPPER(NVL(v_cal_dtype, 'Work')) IN ('REST', 'HOLIDAY')
+               OR INSTR(NVL(v_d.KRONOS_PAYCODE, ''), '休息日') > 0
+               OR INSTR(NVL(v_d.KRONOS_PAYCODE, ''), '节假日') > 0 THEN
+              v_rest_skip := TRUE;
+            END IF;
+          END IF;
+
+          IF v_rest_skip THEN
+            INSERT INTO LEAVE_DAILY_DETAIL
+                (DETAIL_ID, BATCH_ID, DOC_NO, DOC_VERSION, EMPLOYEE_NO, LEAVE_DATE,
+                 TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE, REF_DETAIL_ID,
+                 CALC_BASIS, SHIFT_BEFORE, SHIFT_AFTER, STATUS)
+            VALUES
+                (SEQ_LEAVE_DAILY_DETAIL.NEXTVAL, v_d.BATCH_ID, v_d.DOC_NO, v_d.DOC_VERSION,
+                 v_d.EMPLOYEE_NO, v_d.LEAVE_DATE,
+                 PKG_LEAVE_CONST.C_TASK_RESTORE_SHIFT, v_d.ACTION_ORDER, v_d.KRONOS_PAYCODE,
+                 v_d.DETAIL_ID,
+                 '{"derive":"CANCEL_PAYCODE休息日无排班跳过还原","src_detail":' || v_d.DETAIL_ID || '}',
+                 NULL, 'SKIP:休息日无排班', PKG_LEAVE_CONST.C_STATUS_SUCCESS);
+          ELSE
+            INSERT INTO LEAVE_DAILY_DETAIL
+                (DETAIL_ID, BATCH_ID, DOC_NO, DOC_VERSION, EMPLOYEE_NO, LEAVE_DATE,
+                 TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE, REF_DETAIL_ID,
+                 CALC_BASIS, SHIFT_BEFORE, STATUS)
+            VALUES
+                (SEQ_LEAVE_DAILY_DETAIL.NEXTVAL, v_d.BATCH_ID, v_d.DOC_NO, v_d.DOC_VERSION,
+                 v_d.EMPLOYEE_NO, v_d.LEAVE_DATE,
+                 PKG_LEAVE_CONST.C_TASK_RESTORE_SHIFT, v_d.ACTION_ORDER, v_d.KRONOS_PAYCODE,
+                 v_d.DETAIL_ID,
+                 '{"derive":"CANCEL_PAYCODE成功派生班次还原任务(需求5)","src_detail":' || v_d.DETAIL_ID || '}',
+                 v_shift_snapshot,
+                 PKG_LEAVE_CONST.C_STATUS_PENDING);
+          END IF;
+        END;
       END IF;
     ELSE
       -- 需求9:失败 → 重试次数 +1;未超限 RETRY,超限 FAILED
