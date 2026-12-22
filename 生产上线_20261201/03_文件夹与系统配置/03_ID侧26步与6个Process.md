@@ -116,7 +116,9 @@
 
 1. 现有 `VIVO_BPMLeaveSync`（24 步）→ 改名 `VIVO_Leave_OLD_FullChain`，设 **Disabled / 不挂调度**，**不要删**。
 2. 理由：新老 Process 引用同一批 RUNNING 批。并存会出现两处 S02 抢建批、两处 S21 抢收口 → 串批。
-3. 回滚时反向操作即可（新 6 个 Disabled，老的恢复 Enabled）。
+3. **⚠ 若现网老接口为请假+出差合跑的 `VIVO_BPMLeaveTravelImport`（50 步）**：切流前先确认出差同步是否仍在该 Process 中——若是，**仅禁用请假相关 Step**，不要把整条 Process 直接 Disabled 以免误断出差同步。
+4. **S01 初始水位对齐**：新库首轮运行前，务必把 `VIVO_Leave_S01_LoadBPMToSTG` 的 `SyncCreateDate` 条件改为 `GREATEST(trunc(sysdate - 5), to_date('<老接口末次运行开始时间-1分钟>', 'yyyy/mm/dd hh24:mi:ss'))`（**取开始时间，不取结束时间**，详见总纲阶段 6.5）。
+5. 回滚时反向操作即可（新 6 个 Disabled，老的恢复 Enabled）。
 
 ---
 
