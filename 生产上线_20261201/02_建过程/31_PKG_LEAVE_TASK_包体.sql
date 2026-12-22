@@ -891,6 +891,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     v_vpay         VARCHAR2(100);  -- 写入付码解析出的承载小时付码
     v_dup          NUMBER;         -- 当日承载付码去重后发生次数
     v_dup_sec      NUMBER;         -- 当日承载付码去重后合计秒数
+    v_prior_sec    NUMBER;         -- 2026-12-22: 同人同日同付码其他已成功未取消单据合计秒数
     CURSOR c_claim IS
       SELECT DETAIL_ID, RETRY_COUNT, EMPLOYEE_NO, LEAVE_DATE, KRONOS_PAYCODE, DOC_NO,
              ACT_DURATION   -- 57 号:写前防重判据需要本次期望时长
@@ -998,7 +999,25 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                    AND t.APPLYDATE = TRUNC(r.LEAVE_DATE)
                    AND t.PAYCODENAME = v_vpay
                  GROUP BY t.WFCTOTALID) g;
-        IF v_dup > 0 AND v_dup_sec + 60 >= ROUND(NVL(r.ACT_DURATION, 0) * 3600) THEN
+        -- 2026-12-22 修复: 同人同日同假别多段(如上午4h+下午4h)第二段领取时，
+        -- 需扣除其他已 SUCCESS 且未取消单据的期望秒数，避免把第二段误判为 IDEMPOTENT_SKIP 吞掉。
+        SELECT NVL(SUM(ROUND(NVL(w.ACT_DURATION, 0) * 3600)), 0)
+          INTO v_prior_sec
+          FROM LEAVE_DAILY_DETAIL w
+         WHERE w.EMPLOYEE_NO = r.EMPLOYEE_NO
+           AND TRUNC(w.LEAVE_DATE) = TRUNC(r.LEAVE_DATE)
+           AND w.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
+           AND w.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+           AND NVL(w.EXCEPTION_FLAG, 'N') = 'N'
+           AND w.DOC_NO <> r.DOC_NO
+           AND w.KRONOS_PAYCODE IN (r.KRONOS_PAYCODE, v_vpay)
+           AND NOT EXISTS (
+                 SELECT 1 FROM LEAVE_DAILY_DETAIL c
+                  WHERE c.REF_DETAIL_ID = w.DETAIL_ID
+                    AND c.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                    AND c.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+               );
+        IF v_dup > 0 AND v_dup_sec + 60 >= v_prior_sec + ROUND(NVL(r.ACT_DURATION, 0) * 3600) THEN
           UPDATE LEAVE_DAILY_DETAIL
              SET STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
                  KRONOS_RECORD_ID = 'IDEMPOTENT_SKIP',
@@ -1316,11 +1335,48 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     v_schd_cnt NUMBER := 0;   -- 2026-12-18: 远期日期 VP_PAYCODEEDITSCHD 排班付码兜底计数
     v_schd_max NUMBER := 0;
     v_schd_sum NUMBER := 0;
+    v_day_expect     NUMBER := 0;   -- 2026-12-22: 同人同日同付码所有有效/在途写入合计期望秒数
+    v_batch_same_cnt NUMBER := 1;   -- 2026-12-22: 同批同人同日同付码写入条数(多段同日同时下发)
+    v_my_batch       VARCHAR2(64);
   BEGIN
     p_ok        := FALSE;
     p_can_retry := FALSE;
     v_expect    := ROUND(NVL(p_hours, 0) * 3600);
     v_vpay      := pr_m5_verify_paycode(p_paycode);
+
+    -- 2026-12-22 修复同人同日同假别多段(如上午4h+下午4h同批下发):
+    --   合计期望 = 当日该付码全部有效(在途 PROCESSING + 已成功未取消 SUCCESS + 本条)之和;
+    --   同批条数 = 本批同时下发的条数。单段场景下 v_day_expect = v_expect, v_batch_same_cnt = 1, 零回归。
+    BEGIN
+      SELECT BATCH_ID INTO v_my_batch FROM LEAVE_DAILY_DETAIL WHERE DETAIL_ID = p_detail_id;
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN v_my_batch := NULL;
+    END;
+    SELECT NVL(SUM(ROUND(NVL(w.ACT_DURATION, 0) * 3600)), 0),
+           NVL(SUM(CASE WHEN w.DETAIL_ID = p_detail_id
+                             OR w.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
+                             OR (w.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS AND w.BATCH_ID = v_my_batch)
+                        THEN 1 ELSE 0 END), 0)
+      INTO v_day_expect, v_batch_same_cnt
+      FROM LEAVE_DAILY_DETAIL w
+     WHERE w.EMPLOYEE_NO = p_employee_no
+       AND TRUNC(w.LEAVE_DATE) = TRUNC(p_leave_date)
+       AND w.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
+       AND NVL(w.EXCEPTION_FLAG, 'N') = 'N'
+       AND w.KRONOS_PAYCODE IN (p_paycode, v_vpay)
+       AND (
+            w.DETAIL_ID = p_detail_id
+            OR w.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
+            OR (w.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                AND NOT EXISTS (
+                      SELECT 1 FROM LEAVE_DAILY_DETAIL c
+                       WHERE c.REF_DETAIL_ID = w.DETAIL_ID
+                         AND c.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
+                         AND c.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                    ))
+           );
+    v_day_expect     := GREATEST(NVL(v_day_expect, 0), v_expect);
+    v_batch_same_cnt := GREATEST(NVL(v_batch_same_cnt, 1), 1);
 
     -- 2026-11-04 修订:按 Kronos Timecards 的实际语义取数。
     --   UI 上一次合法写入会显示两行:
@@ -1367,12 +1423,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       --      注意:此处统计的是承载付码侧,不含父付码。
       --      一次合法写入 = 父发生 1 个 + 承载发生 1 个,数量上另算;
       --      若父付码与承载付码数量不一致,说明写入本身异常,由闸3 兜住。
-      IF v_new_cnt > 1 THEN
+      IF v_new_cnt > v_batch_same_cnt THEN
         p_reason := '重复写入:' || v_new_cnt || ' 次新承载发生(承载付码 ' ||
-                    v_vpay || '),应仅 1 次;单次 ' ||
+                    v_vpay || '),应仅 ' || v_batch_same_cnt || ' 次;单次 ' ||
                     ROUND(v_new_max / 3600, 2) || 'h,当前合计 ' ||
-                    ROUND(v_all_sum / 3600, 2) || 'h,期望 ' ||
-                    ROUND(v_expect / 3600, 2) || 'h';
+                    ROUND(v_all_sum / 3600, 2) || 'h,当日总期望 ' ||
+                    ROUND(v_day_expect / 3600, 2) || 'h';
       ELSIF v_new_cnt = 0 THEN
         -- 2026-11-18:NEW_CNT=0 表示新发生可能尚未落进 vp_totals(异步延迟),
         -- 标可重试交 sp_after_kni_write 整批等待后重核;其余失败分支判定确定,不重试。
@@ -1382,17 +1438,15 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
         ELSE
           p_reason := '承载付码 "' || v_vpay || '" 无新发生(WFCTOTALID 均在基线内),判定未写入';
         END IF;
-      -- 闸2:单次时长必须匹配
-      ELSIF ABS(v_new_max - v_expect) > 60 THEN
+      -- 闸2:单段时单次时长必须匹配;同批多段时允许单次最大>=本段期望,由闸3总合计兜底
+      ELSIF v_batch_same_cnt = 1 AND ABS(v_new_max - v_expect) > 60 THEN
         p_reason := '出现新付码发生但时长不符:实测 ' ||
                     ROUND(v_new_max / 3600, 2) || 'h,期望 ' ||
                     ROUND(v_expect / 3600, 2) || 'h(可能余额不足或部分写入)';
-      -- 闸3:承载付码去重后"当日合计"必须等于期望
-      --      这正是 UI 上该付码当天数量之和。8:00 组 8h + 8:15 组 8h = 16h
-      --      ≠ 期望 8h → 判失败,与人工看 Timecards 的结论一致。
-      ELSIF ABS(v_all_sum - v_expect) > 60 THEN
+      -- 闸3:承载付码去重后"当日合计"必须等于当日总期望 v_day_expect
+      ELSIF ABS(v_all_sum - v_day_expect) > 60 THEN
         p_reason := '当日该付码数量合计不符:当前 ' || ROUND(v_all_sum / 3600, 2) ||
-                    'h,期望 ' || ROUND(v_expect / 3600, 2) ||
+                    'h,期望 ' || ROUND(v_day_expect / 3600, 2) ||
                     'h(单次时长虽对,但当天该付码总量与申请不一致,疑似历史残留或重复申请)';
       ELSE
         p_ok     := TRUE;
@@ -1431,14 +1485,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                       ';SCHD_MAX_SEC=' || v_schd_max ||
                       ';SCHD_SUM_SEC=' || v_schd_sum ||
                       ';EXPECT_SEC=' || v_expect;
-          IF v_schd_sum - 60 > v_expect THEN
+          IF v_schd_sum - 60 > v_day_expect THEN
             p_reason := '排班付码兜底核对总量超额:当前合计 ' || ROUND(v_schd_sum / 3600, 2) ||
-                        'h,期望 ' || ROUND(v_expect / 3600, 2) || 'h,疑似重复或历史残留';
-          ELSIF v_schd_max + 60 >= v_expect THEN
+                        'h,当日总期望 ' || ROUND(v_day_expect / 3600, 2) || 'h,疑似重复或历史残留';
+          ELSIF v_schd_sum + 60 >= v_day_expect AND v_schd_max + 60 >= v_expect THEN
             p_ok     := TRUE;
-            p_reason := '排班付码兜底核对通过(VP_PAYCODEEDITSCHD):实测 ' ||
-                        ROUND(v_schd_max / 3600, 2) || 'h,期望 ' ||
-                        ROUND(v_expect / 3600, 2) || 'h';
+            p_reason := '排班付码兜底核对通过(VP_PAYCODEEDITSCHD):合计 ' ||
+                        ROUND(v_schd_sum / 3600, 2) || 'h,当日总期望 ' ||
+                        ROUND(v_day_expect / 3600, 2) || 'h';
           ELSE
             p_reason := '排班付码兜底核对时长不足:实测 ' || ROUND(v_schd_max / 3600, 2) ||
                         'h,期望 ' || ROUND(v_expect / 3600, 2) || 'h';
@@ -1448,12 +1502,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
           p_can_retry := TRUE;
           p_reason := '降级核对(无基线):Kronos 中无承载付码 "' || v_vpay || '" 记录';
         END IF;
-      ELSIF v_all_sum - 60 > v_expect THEN
-        -- 总量已超出期望:即使单次时长够,也不判成功(可能已有多余记录)
+      ELSIF v_all_sum - 60 > v_day_expect THEN
+        -- 总量已超出当日总期望:即使单次时长够,也不判成功(可能已有多余记录)
         p_reason := '降级核对总量超额:当前合计 ' || ROUND(v_all_sum / 3600, 2) ||
-                    'h,期望 ' || ROUND(v_expect / 3600, 2) ||
+                    'h,当日总期望 ' || ROUND(v_day_expect / 3600, 2) ||
                     'h,疑似重复或历史残留,转 M7 人工复核';
-      ELSIF v_all_max + 60 >= v_expect THEN
+      ELSIF v_all_sum + 60 >= v_day_expect AND v_all_max + 60 >= v_expect THEN
         p_ok     := TRUE;
         p_reason := '降级核对通过(无基线):实测 ' || ROUND(v_all_max / 3600, 2) ||
                     'h,期望 ' || ROUND(v_expect / 3600, 2) || 'h';

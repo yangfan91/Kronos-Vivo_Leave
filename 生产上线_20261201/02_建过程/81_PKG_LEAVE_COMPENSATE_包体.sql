@@ -95,7 +95,29 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
         RETURN;
       END IF;
 
-      v_expect := ROUND(NVL(v_d.ACT_DURATION, 0) * 3600);
+      -- 2026-12-22 修复: 同人同日同付码多段(如上午4h+下午4h)按当日有效写入合计校验，避免误判 CONFLICT
+      SELECT GREATEST(
+               ROUND(NVL(v_d.ACT_DURATION, 0) * 3600),
+               NVL(SUM(ROUND(NVL(w.ACT_DURATION, 0) * 3600)), 0)
+             )
+        INTO v_expect
+        FROM LEAVE_DAILY_DETAIL w
+       WHERE w.EMPLOYEE_NO = v_d.EMPLOYEE_NO
+         AND TRUNC(w.LEAVE_DATE) = TRUNC(v_d.LEAVE_DATE)
+         AND w.TASK_TYPE = 'WRITE_PAYCODE'
+         AND NVL(w.EXCEPTION_FLAG, 'N') = 'N'
+         AND w.KRONOS_PAYCODE = v_vpay
+         AND (
+              w.DETAIL_ID = v_d.DETAIL_ID
+              OR w.STATUS IN ('PROCESSING', 'RETRY')
+              OR (w.STATUS = 'SUCCESS'
+                  AND NOT EXISTS (
+                        SELECT 1 FROM LEAVE_DAILY_DETAIL c
+                         WHERE c.REF_DETAIL_ID = w.DETAIL_ID
+                           AND c.TASK_TYPE = 'CANCEL_PAYCODE'
+                           AND c.STATUS = 'SUCCESS'
+                      ))
+             );
       BEGIN
         EXECUTE IMMEDIATE
           'SELECT COUNT(*), NVL(SUM(g.sec), 0) FROM ( ' ||
