@@ -207,7 +207,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
     UPDATE LEAVE_BATCH
        SET BATCH_STATUS = p_status,
            FINISH_TIME  = SYSDATE,
-           REMARK       = SUBSTR(p_remark, 1, 500)
+           REMARK       = SUBSTR(
+                            CASE
+                              WHEN REMARK IS NOT NULL AND p_remark IS NOT NULL
+                                THEN p_remark || ' | ' || REMARK
+                              ELSE NVL(p_remark, REMARK)
+                            END, 1, 500)
      WHERE BATCH_ID = p_batch_id;
     COMMIT;
   EXCEPTION

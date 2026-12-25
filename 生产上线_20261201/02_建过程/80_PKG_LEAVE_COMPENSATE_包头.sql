@@ -48,7 +48,7 @@ CREATE OR REPLACE PACKAGE pkg_leave_compensate IS
   --   ① 只处理 STATUS=RETRY / EXCEPTION_FLAG='N' / 非本批 的明细;
   --   ② TASK_TYPE 限 WRITE_PAYCODE/CANCEL_PAYCODE/RESTORE_SHIFT/SHIFT_CUT
   --      (DELETE_CUT_SHIFT 的 sp_claim 派生逻辑特殊,暂不纳入);
-  --   ③ 重挂保持 STATUS=RETRY(不改成 PENDING),RETRY_COUNT+1;
+  --   ③ 重挂保持 STATUS=RETRY(不改成 PENDING),仅迁移 BATCH_ID,不再重复累加 RETRY_COUNT(由各执行/核验步在真实失败时累加);
   --   ④ RETRY_COUNT >= PKG_LEAVE_CONST.C_RETRY_LIMIT(=5) 的转 FAILED+转人工,
   --      不再重挂,避免无限循环;
   --   ⑤ 每条重挂前用 pr_log 写 REQUEUE 日志,API_RESPONSE 记原批次,
