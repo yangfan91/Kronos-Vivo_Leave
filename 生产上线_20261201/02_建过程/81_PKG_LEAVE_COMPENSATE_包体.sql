@@ -168,12 +168,20 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
 
     -- M3 取消：目标发生是否已消失
     ELSIF v_d.TASK_TYPE = 'CANCEL_PAYCODE' THEN
-      IF v_d.M3_TARGET_IDS IS NULL THEN
-        p_actual_state := 'NOT_VERIFIABLE';
-        RETURN;
-      END IF;
-      v_target_wft := TRIM(SUBSTR(v_d.M3_TARGET_IDS, 1,
-                                  INSTR(v_d.M3_TARGET_IDS || '/', '/') - 1));
+      DECLARE
+        v_m3_target_ids VARCHAR2(1000);
+      BEGIN
+        SELECT MAX(TARGET_IDS) INTO v_m3_target_ids
+          FROM LEAVE_TASK_VERIFY_EXT
+         WHERE DETAIL_ID = v_d.DETAIL_ID
+           AND STEP_CODE = 'M3';
+        IF v_m3_target_ids IS NULL THEN
+          p_actual_state := 'NOT_VERIFIABLE';
+          RETURN;
+        END IF;
+        v_target_wft := TRIM(SUBSTR(v_m3_target_ids, 1,
+                                    INSTR(v_m3_target_ids || '/', '/') - 1));
+      END;
       IF v_target_wft IS NULL OR LENGTH(v_target_wft) = 0 THEN
         p_actual_state := 'NOT_VERIFIABLE';
         RETURN;
@@ -213,17 +221,26 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
 
     -- M4 还原 / M6 切割：当日有效排班与 SHIFT_BEFORE 的关系
     ELSIF v_d.TASK_TYPE IN ('RESTORE_SHIFT', 'SHIFT_CUT') THEN
-      -- 2026-12-17 修复: 隐藏段模式(HIDE:%)不删除 shiftassignmnt 原班次,
-      -- 不能用"原班次消失"判据核对, 保守返回 NOT_VERIFIABLE 避免误把 SUCCESS 改 FAILED
-      IF v_d.TASK_TYPE = 'SHIFT_CUT' AND TRIM(NVL(v_d.SHIFT_AFTER, '')) LIKE 'HIDE:%' THEN
-        p_actual_state := 'NOT_VERIFIABLE';
-        RETURN;
-      END IF;
-      IF v_d.SHIFT_BEFORE IS NULL THEN
-        p_actual_state := 'NOT_VERIFIABLE';
-        RETURN;
-      END IF;
-      v_want_shift := TRIM(v_d.SHIFT_BEFORE);
+      DECLARE
+        v_shift_before VARCHAR2(200);
+        v_shift_after  VARCHAR2(200);
+      BEGIN
+        SELECT MAX(SHIFT_BEFORE), MAX(SHIFT_AFTER)
+          INTO v_shift_before, v_shift_after
+          FROM LEAVE_TASK_SHIFT_EXT
+         WHERE DETAIL_ID = v_d.DETAIL_ID;
+        -- 2026-12-17 修复: 隐藏段模式(HIDE:%)不删除 shiftassignmnt 原班次,
+        -- 不能用"原班次消失"判据核对, 保守返回 NOT_VERIFIABLE 避免误把 SUCCESS 改 FAILED
+        IF v_d.TASK_TYPE = 'SHIFT_CUT' AND TRIM(NVL(v_shift_after, '')) LIKE 'HIDE:%' THEN
+          p_actual_state := 'NOT_VERIFIABLE';
+          RETURN;
+        END IF;
+        IF v_shift_before IS NULL THEN
+          p_actual_state := 'NOT_VERIFIABLE';
+          RETURN;
+        END IF;
+        v_want_shift := TRIM(v_shift_before);
+      END;
       BEGIN
         EXECUTE IMMEDIATE
           'SELECT LISTAGG(sa.shiftcodeid, '','') WITHIN GROUP (ORDER BY sa.shiftcodeid) ' ||

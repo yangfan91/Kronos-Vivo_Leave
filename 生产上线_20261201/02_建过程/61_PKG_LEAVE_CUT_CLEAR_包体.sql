@@ -70,8 +70,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
     PRAGMA AUTONOMOUS_TRANSACTION;
     CURSOR c IS
       SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE, d.DOC_NO, d.DOC_VERSION,
-             d.KRONOS_PAYCODE, d.ACTION_ORDER, d.SHIFT_BEFORE, d.STATUS
+             d.KRONOS_PAYCODE, d.ACTION_ORDER, s.SHIFT_BEFORE, d.STATUS
         FROM LEAVE_DAILY_DETAIL d
+        LEFT JOIN LEAVE_TASK_SHIFT_EXT s ON s.DETAIL_ID = d.DETAIL_ID
        WHERE d.BATCH_ID = p_batch_id
          AND d.TASK_TYPE = 'RESTORE_SHIFT'
          AND d.STATUS IN ('PENDING', 'PROCESSING', 'RETRY', 'SUCCESS')
@@ -81,11 +82,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
          --           同样要进入 S09B 派生清空任务+复位原班，与 HIDE 特例共用一条链路。
          AND ( EXISTS (
                SELECT 1 FROM LEAVE_DAILY_DETAIL c2
+                 JOIN LEAVE_TASK_SHIFT_EXT cs ON cs.DETAIL_ID = c2.DETAIL_ID
                 WHERE c2.EMPLOYEE_NO = d.EMPLOYEE_NO
                   AND TRUNC(c2.LEAVE_DATE) = TRUNC(d.LEAVE_DATE)
                   AND c2.TASK_TYPE = 'SHIFT_CUT'
                   AND NVL(c2.EXCEPTION_FLAG, 'N') = 'N'
-                  AND c2.SHIFT_AFTER LIKE 'HIDE:%')
+                  AND cs.SHIFT_AFTER LIKE 'HIDE:%')
                OR NVL(INSTR(NVL(d.CALC_BASIS,''), 'full_delete_route'), 0) > 0 )
          -- 同人同日只清空一次
          AND NOT EXISTS (
@@ -110,6 +112,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
     v_dedup   NUMBER := 0;
     v_err     NUMBER := 0;
     v_dup     NUMBER := 0;
+    v_new_id  NUMBER;
   BEGIN
     -- 先复位本批已重挂的 RETRY 清空任务及对应 RESTORE_SHIFT，确保 S09C 能重新执行
     FOR r2 IN c_retry LOOP
@@ -122,11 +125,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
         IF r2.REF_DETAIL_ID IS NOT NULL THEN
           UPDATE LEAVE_DAILY_DETAIL
              SET STATUS = 'PROCESSING',
-                 SHIFT_AFTER = NULL,
                  UPDATED_TIME = SYSDATE
            WHERE DETAIL_ID = r2.REF_DETAIL_ID
              AND TASK_TYPE = 'RESTORE_SHIFT'
              AND NVL(EXCEPTION_FLAG, 'N') = 'N';
+          UPDATE LEAVE_TASK_SHIFT_EXT
+             SET SHIFT_AFTER = NULL,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r2.REF_DETAIL_ID;
         END IF;
 
         pr_log2(r2.DETAIL_ID, 'PROCESSING', p_batch_id,
@@ -161,11 +167,19 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
           UPDATE LEAVE_DAILY_DETAIL
              SET STATUS         = 'SUCCESS',
                  EXCEPTION_FLAG = 'N',
-                 SHIFT_AFTER    = CASE WHEN r.SHIFT_BEFORE IS NOT NULL
-                                       THEN 'ID:' || r.SHIFT_BEFORE || '(同日合并还原)'
-                                       ELSE SHIFT_AFTER END,
                  UPDATED_TIME   = SYSDATE
            WHERE DETAIL_ID = r.DETAIL_ID;
+          IF r.SHIFT_BEFORE IS NOT NULL THEN
+            MERGE INTO LEAVE_TASK_SHIFT_EXT t
+            USING (SELECT r.DETAIL_ID AS DETAIL_ID,
+                          'ID:' || r.SHIFT_BEFORE || '(同日合并还原)' AS SA FROM DUAL) s
+               ON (t.DETAIL_ID = s.DETAIL_ID)
+            WHEN MATCHED THEN
+              UPDATE SET t.SHIFT_AFTER = s.SA, t.UPDATED_TIME = SYSDATE
+            WHEN NOT MATCHED THEN
+              INSERT (DETAIL_ID, SHIFT_AFTER, CREATED_TIME, UPDATED_TIME)
+              VALUES (s.DETAIL_ID, s.SA, SYSDATE, SYSDATE);
+          END IF;
           pr_log2(r.DETAIL_ID, 'SUCCESS', p_batch_id,
                   '同人同日已有清空与还原任务,本条合并收口(防S09C/S10重复执行)', 'DEDUP');
           v_dedup := v_dedup + 1;
@@ -174,23 +188,32 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
 
         INSERT INTO LEAVE_DAILY_DETAIL
           (DETAIL_ID, BATCH_ID, DOC_NO, DOC_VERSION, EMPLOYEE_NO, LEAVE_DATE,
-           TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE, REF_DETAIL_ID, SHIFT_BEFORE,
+           TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE, REF_DETAIL_ID,
            CALC_BASIS, STATUS)
         VALUES
           (SEQ_LEAVE_DAILY_DETAIL.NEXTVAL, p_batch_id, r.DOC_NO, r.DOC_VERSION,
            r.EMPLOYEE_NO, r.LEAVE_DATE, C_TASK, r.ACTION_ORDER, r.KRONOS_PAYCODE,
-           r.DETAIL_ID, r.SHIFT_BEFORE,
+           r.DETAIL_ID,
            SUBSTR('{"derive":"取消半天假-班次已切割,先清空当天排班再由M4还原",' ||
                   '"restore_detail":' || r.DETAIL_ID || ',"orig_shift":"' ||
                   NVL(r.SHIFT_BEFORE, '') || '"}', 1, 4000),
-           'PROCESSING');
+           'PROCESSING')
+        RETURNING DETAIL_ID INTO v_new_id;
+
+        IF r.SHIFT_BEFORE IS NOT NULL THEN
+          INSERT INTO LEAVE_TASK_SHIFT_EXT (DETAIL_ID, SHIFT_BEFORE, CREATED_TIME, UPDATED_TIME)
+          VALUES (v_new_id, r.SHIFT_BEFORE, SYSDATE, SYSDATE);
+        END IF;
 
         -- 关键：S09 可能因「原班已在位」把 RESTORE_SHIFT 早判 SUCCESS，
         -- 这里复位成 PROCESSING，保证 S10 一定重新插回原班。
         UPDATE LEAVE_DAILY_DETAIL
            SET STATUS = 'PROCESSING',
                EXCEPTION_FLAG = 'N',
-               SHIFT_AFTER = NULL,
+               UPDATED_TIME = SYSDATE
+         WHERE DETAIL_ID = r.DETAIL_ID;
+        UPDATE LEAVE_TASK_SHIFT_EXT
+           SET SHIFT_AFTER = NULL,
                UPDATED_TIME = SYSDATE
          WHERE DETAIL_ID = r.DETAIL_ID;
 
