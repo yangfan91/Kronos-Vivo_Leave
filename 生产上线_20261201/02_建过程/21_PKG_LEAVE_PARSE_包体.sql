@@ -1097,8 +1097,24 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
 
         IF v_shift_error IS NULL AND v_shift.shift_start IS NOT NULL
            AND v_shift.break_start IS NOT NULL AND v_shift.break_end IS NOT NULL THEN
-          -- 有完整班次(含休息段):按班次推导时段
-          IF NVL((v_shift.shift_end - v_shift.shift_start) * 24, 8) > 0
+          -- 2026-12-25 修复 P0: 小时型带精确时刻请假(DURATION_UNIT<>'DAY')不得强行吸附成
+          --   整个半天/全天(SHIFT_AM/SHIFT_PM/SHIFT_FULL),否则请 1h/2h/6h 会导致 M6 误隐藏整半天/整天班次;
+          --   改为保留实际请假区间并裁齐到班次起止内(APPLY_SPAN),由 M6 按真实区间精准隐藏
+          --   (半天假边界紧贴午休时 M6 仍会自动扩吞午休段,零回归)。
+          --   仅 DAY 单位(无精确子时段)沿用半天/全天班次推导。
+          IF v_unit <> 'DAY' AND v_seg_start IS NOT NULL AND v_seg_end IS NOT NULL
+             AND v_seg_end > v_seg_start THEN
+            v_act_start := GREATEST(v_seg_start, v_shift.shift_start);
+            v_act_end   := LEAST(v_seg_end, v_shift.shift_end);
+            IF v_act_end > v_act_start THEN
+              v_slot_src := 'APPLY_SPAN';
+            ELSE
+              -- 请假时刻与班次无交集时保留原始区间,交 M6 安全转人工
+              v_act_start := v_seg_start;
+              v_act_end   := v_seg_end;
+              v_slot_src  := 'APPLY_START';
+            END IF;
+          ELSIF NVL((v_shift.shift_end - v_shift.shift_start) * 24, 8) > 0
              AND v_day_hours <= NVL((v_shift.shift_end - v_shift.shift_start) * 24, 8) / 2 + 0.001 THEN
             IF v_seg_start < v_shift.break_start THEN
               v_act_start := v_shift.shift_start;
