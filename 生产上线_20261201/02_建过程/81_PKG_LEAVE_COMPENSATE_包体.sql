@@ -251,14 +251,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
                AND s.SHIFTSTARTDATE <  TRUNC(v_d.LEAVE_DATE) + 1
                AND s.PAYCODENAME = '休息时间';
             IF v_h_cnt = 0 OR (v_h_exp > 0 AND v_h_sec + 60 < v_h_exp) THEN
-              SELECT COUNT(DISTINCT t.WFCTOTALID), NVL(SUM(t.TIMEINSECONDS), 0)
+              SELECT COUNT(*), NVL(SUM(g.GRP_SEC), 0)
                 INTO v_h_cnt, v_h_sec
-                FROM vp_totals t
-               WHERE t.PERSONNUM = v_d.EMPLOYEE_NO
-                 AND t.WFCTOTALID IS NOT NULL
-                 AND t.APPLYDATE >= TRUNC(v_d.LEAVE_DATE)
-                 AND t.APPLYDATE <  TRUNC(v_d.LEAVE_DATE) + 1
-                 AND t.PAYCODENAME = '休息时间';
+                FROM (SELECT t.WFCTOTALID, MAX(t.TIMEINSECONDS) AS GRP_SEC
+                        FROM vp_totals t
+                       WHERE t.PERSONNUM = v_d.EMPLOYEE_NO
+                         AND t.WFCTOTALID IS NOT NULL
+                         AND t.APPLYDATE >= TRUNC(v_d.LEAVE_DATE)
+                         AND t.APPLYDATE <  TRUNC(v_d.LEAVE_DATE) + 1
+                         AND t.PAYCODENAME = '休息时间'
+                       GROUP BY t.WFCTOTALID) g;
             END IF;
             p_actual_state := 'NORMAL';
             p_actual_done  := (v_h_cnt > 0 AND (v_h_exp <= 0 OR v_h_sec + 60 >= v_h_exp));

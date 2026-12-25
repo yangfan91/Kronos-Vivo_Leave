@@ -57,14 +57,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     END IF;
 
     BEGIN
-      SELECT COUNT(DISTINCT t.WFCTOTALID), NVL(SUM(t.TIMEINSECONDS), 0)
+      SELECT COUNT(*), NVL(SUM(g.GRP_SEC), 0)
         INTO v_cnt, v_sec
-        FROM vp_totals t
-       WHERE t.PERSONNUM = p_emp
-         AND t.WFCTOTALID IS NOT NULL
-         AND t.APPLYDATE >= TRUNC(p_date)
-         AND t.APPLYDATE <  TRUNC(p_date) + 1
-         AND t.PAYCODENAME = C_HIDE_PAYCODE;
+        FROM (SELECT t.WFCTOTALID, MAX(t.TIMEINSECONDS) AS GRP_SEC
+                FROM vp_totals t
+               WHERE t.PERSONNUM = p_emp
+                 AND t.WFCTOTALID IS NOT NULL
+                 AND t.APPLYDATE >= TRUNC(p_date)
+                 AND t.APPLYDATE <  TRUNC(p_date) + 1
+                 AND t.PAYCODENAME = C_HIDE_PAYCODE
+               GROUP BY t.WFCTOTALID) g;
     EXCEPTION
       WHEN OTHERS THEN
         v_cnt := 0;
