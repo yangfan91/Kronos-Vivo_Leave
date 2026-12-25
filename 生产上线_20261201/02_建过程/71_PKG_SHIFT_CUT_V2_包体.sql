@@ -283,11 +283,19 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         v_nseg := 0;
         v_emsg := NULL;
 
-        -- ---------- 需求4-①：人员主数据缺失 -> 保守跳过，不改状态 ----------
+        -- ---------- 需求4-①：人员主数据缺失 -> 标记 FAILED+转人工，避免遗留在途 PROCESSING 阻断 S21 收口 ----------
         IF NOT f_emp_exists(r.EMPLOYEE_NO) THEN
           v_skip := v_skip + 1;
-          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
-                  'NOT_VERIFIABLE:员工不在vp_employeev42,保守跳过(跨环境人员差异)',
+          pr_set_shift_after(r.DETAIL_ID, 'MANUAL:员工主数据缺失');
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS           = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 EXCEPTION_FLAG   = 'Y',
+                 EXCEPTION_REASON = SUBSTRB(NVL(EXCEPTION_REASON || ';', '') ||
+                   'S17员工不在vp_employeev42主数据中，无法核验排班，转人工', 1, 4000),
+                 UPDATED_TIME     = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  'NOT_VERIFIABLE:员工不在vp_employeev42,标记失败转人工',
                   'emp=' || r.EMPLOYEE_NO);
           CONTINUE;
         END IF;

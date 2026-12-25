@@ -181,9 +181,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_full_day IS
         ' WHERE EMPLOYEEID = :1 ' ||
         '   AND NVL(DELETEDSW,0) = 0 ' ||
         '   AND SHIFTSTARTDATE >= TRUNC(:2) ' ||
-        '   AND SHIFTSTARTDATE <  TRUNC(:2) + 1 ' ||
-        '   AND ( :3 IS NULL OR TO_CHAR(SHIFTCODEID) <> :3 )'
-        INTO v_cnt USING v_empid, v_dt, v_shift;
+        '   AND SHIFTSTARTDATE <  TRUNC(:3) + 1 ' ||
+        '   AND ( :4 IS NULL OR TO_CHAR(SHIFTCODEID) <> :5 )'
+        INTO v_cnt USING v_empid, v_dt, v_dt, v_shift, v_shift;
     EXCEPTION
       WHEN OTHERS THEN RETURN 'NV';
     END;

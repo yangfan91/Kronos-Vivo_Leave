@@ -249,6 +249,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
         RAISE_APPLICATION_ERROR(-20002,
           'SKIP:running-exists - 已存在 RUNNING 批次, 已阻断本轮 S02/S03 防止串批');
       END IF;
+      -- 建批成功后立即绑定 v_batch，确保后续初始化异常时 pr_log_fail 能把新建批次标 FAILED，不遗留僵死 RUNNING
+      v_batch := v_new;
       -- 56 号 RETRY 闭环：把历史 DONE/FAILED 批的悬空 RETRY 明细重挂到本批，
       -- 交由本轮 S06~S19 各 Step 重新领取执行。零 Process 改动、可随 38.3 回滚。
       BEGIN
