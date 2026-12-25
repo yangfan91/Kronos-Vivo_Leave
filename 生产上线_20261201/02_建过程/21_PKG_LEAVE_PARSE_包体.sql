@@ -56,13 +56,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         (ERROR_ID, BATCH_ID, STG_ROWID, BPM_DOC_NO, EMPLOYEE_NO,
          LEAVE_TYPE_BPM, ERROR_MESSAGE)
     VALUES
-        (SEQ_LEAVE_STAGE_ERROR_LOG.NEXTVAL, p_batch_id, ROWIDTOCHAR(p_rowid),
-         p_doc_no, p_emp_no, p_leave_type, SUBSTR(p_error, 1, 4000));
+        (SEQ_LEAVE_STAGE_ERROR_LOG.NEXTVAL, SUBSTRB(p_batch_id, 1, 64),
+         SUBSTRB(ROWIDTOCHAR(p_rowid), 1, 18),
+         SUBSTRB(p_doc_no, 1, 64), SUBSTRB(p_emp_no, 1, 32),
+         SUBSTRB(p_leave_type, 1, 100), SUBSTRB(p_error, 1, 4000));
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
       ROLLBACK;
-      RAISE;
+      -- 写错误日志本身失败不得反杀主流程、触发外层整批回滚
+      DBMS_OUTPUT.PUT_LINE('pr_log_stage_error 写入失败(忽略): ' || SUBSTR(SQLERRM, 1, 200));
   END pr_log_stage_error;
 
   -- --------------------------------------------------------------------------
