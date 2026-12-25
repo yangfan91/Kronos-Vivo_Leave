@@ -1629,10 +1629,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       END;
     END LOOP;
 
-    IF v_err > 0 THEN
-      RAISE_APPLICATION_ERROR(-20106,
-        'sp_stage_to_raw发现 ' || v_err || ' 条异常，已整体回滚并写入LEAVE_STAGE_ERROR_LOG');
-    END IF;
+    -- 单行脏数据已通过 ROLLBACK TO sp_stg_row 隔离并由自治事务写入 LEAVE_STAGE_ERROR_LOG，
+    -- 不做整批回滚，避免单条脏数据连坐阻断全批正常请假单。
 
     -- ------------------------------------------------------------------------
     -- Phase 2: 修改单全量快照差集 -> 自动给「被删除的人员/假种行」补插 CANCEL

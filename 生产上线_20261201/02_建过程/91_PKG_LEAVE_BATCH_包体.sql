@@ -38,8 +38,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
   -- 61号/P1-8:批次收口可观测性汇总(只读统计,纯加法,不改任何状态/不放行闸门)
   -- 背景:需求原文"相关任务全成功后单据才标记完成"——单据层 refresh_doc_status
   --   已达标(TOTAL_CNT=SUCCESS_CNT→COMPLETED);55号P1-8把"完成"延伸到批次层,
-  --   S21 现在拒绝收口未完成或异常明细，失败批次由 S02 重挂 RETRY 或人工处理。
-  --   汇总只在全批成功后写入 REMARK 和 KNI 返回值。
+  --   仅当 S20 之后仍有未收口 PROCESSING 明细时由 S21 拦停；
+  --   已转人工(EXCEPTION_FLAG='Y') / FAILED / RETRY / WAIT_RECALC 属已处置态，
+  --   批次照常收口 DONE 并将未成功统计固化到 REMARK，供下轮 S02 重挂 RETRY/WAIT_RECALC。
   -- ⚠ 不写 LEAVE_PROCESS_LOG:DETAIL_ID 是 FK(必挂真实明细),写批级汇总会污染
   --   V_LEAVE_TRACE 的"每明细最新一条日志",掩盖真实最后处理步骤。
   -- --------------------------------------------------------------------------
@@ -78,10 +79,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
            ' 单' || v_doc || ' 明细' || v_total ||
            ' 成功' || v_ok || ' 失败' || v_fail ||
            ' 待处理/重试' || v_open || ' 异常' || v_exc ||
-           ' (S21仅允许全成功后DONE)';
+           ' (批次照常DONE,不影响下轮重挂)';
   EXCEPTION
     WHEN OTHERS THEN
-      RAISE;
+      -- 汇总失败绝不能阻断收口
+      RETURN 'P1-8收口[汇总异常,不影响DONE]:' || SUBSTR(SQLERRM, 1, 120);
   END f_close_summary;
 
   -- --------------------------------------------------------------------------
@@ -339,14 +341,17 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
       WHEN 'S20' THEN
         pkg_leave_compensate.sp_compensate(v_batch);
       WHEN 'S21' THEN
+        -- 仅拦停 S20 后仍卡在 PROCESSING 且未转人工的在途异常明细；
+        -- 正常转人工(EXCEPTION_FLAG='Y')、FAILED、RETRY、WAIT_RECALC 放行收口，
+        -- 并将汇总写入 LEAVE_BATCH.REMARK，确保下轮 S02 跨批重挂闭环不断裂。
         SELECT COUNT(*) INTO v_cnt
           FROM LEAVE_DAILY_DETAIL
          WHERE BATCH_ID = v_batch
-           AND (NVL(STATUS, '?') <> PKG_LEAVE_CONST.C_STATUS_SUCCESS
-                OR NVL(EXCEPTION_FLAG, 'N') = 'Y');
+           AND STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
+           AND NVL(EXCEPTION_FLAG, 'N') = 'N';
         IF v_cnt > 0 THEN
           RAISE_APPLICATION_ERROR(-20154,
-            'S21拒绝收口:本批仍有 ' || v_cnt || ' 条未成功或异常明细');
+            'S21拒绝收口:本批仍有 ' || v_cnt || ' 条在途PROCESSING明细未收口');
         END IF;
         pkg_leave_compensate.sp_close_batch(v_batch);
         v_ret := f_close_summary(v_batch);
@@ -359,11 +364,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
         RETURN 'SKIP:unknown-step:' || v_step;
     END CASE;
 
-    -- 下游步骤有些以统计字符串报告异常。出现错误标记时必须让 Connect
-    -- 将该步标红，避免状态仍被推进到下一阶段。
-    IF v_ret IS NOT NULL AND
-       (INSTR(UPPER(v_ret), 'ERR:') > 0 OR
-        REGEXP_LIKE(UPPER(v_ret), '(ERR|NG)=[1-9]')) THEN
+    -- 下游步骤级致命异常会返回 'ERR:' 标记，必须让 Connect 标红；
+    -- 单行核验失败(ng=N/err=N)已在明细表落盘 RETRY/FAILED，不阻断后续 S20/S21 补偿收口。
+    IF v_ret IS NOT NULL AND INSTR(UPPER(v_ret), 'ERR:') > 0 THEN
       RAISE_APPLICATION_ERROR(-20153,
         '步骤 ' || v_step || ' 返回失败:' || SUBSTR(v_ret, 1, 300));
     END IF;

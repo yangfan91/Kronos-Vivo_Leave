@@ -229,11 +229,45 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
           INTO v_shift_before, v_shift_after
           FROM LEAVE_TASK_SHIFT_EXT
          WHERE DETAIL_ID = v_d.DETAIL_ID;
-        -- 2026-12-17 修复: 隐藏段模式(HIDE:%)不删除 shiftassignmnt 原班次,
-        -- 不能用"原班次消失"判据核对, 保守返回 NOT_VERIFIABLE 避免误把 SUCCESS 改 FAILED
+        -- 隐藏段模式(HIDE:%)通过 S18 写入「休息时间」排班付码：
+        -- 回读 VP_PAYCODEEDITSCHD / VP_TOTALS 核对真实写入结果，不再盲目返回 NOT_VERIFIABLE
         IF v_d.TASK_TYPE = 'SHIFT_CUT' AND TRIM(NVL(v_shift_after, '')) LIKE 'HIDE:%' THEN
-          p_actual_state := 'NOT_VERIFIABLE';
-          RETURN;
+          DECLARE
+            v_h_txt  VARCHAR2(40) := REGEXP_SUBSTR(TRIM(v_shift_after), '[^:]+$', 1, 1);
+            v_h_exp  NUMBER := 0;
+            v_h_cnt  NUMBER := 0;
+            v_h_sec  NUMBER := 0;
+          BEGIN
+            BEGIN
+              v_h_exp := ROUND(TO_NUMBER(v_h_txt, '9990.99', 'NLS_NUMERIC_CHARACTERS=''.,''') * 3600);
+            EXCEPTION
+              WHEN OTHERS THEN v_h_exp := 0;
+            END;
+            SELECT COUNT(*), NVL(SUM(s.PCETIMEINSECONDS), 0)
+              INTO v_h_cnt, v_h_sec
+              FROM vp_paycodeeditschd s
+             WHERE s.PERSONNUM = v_d.EMPLOYEE_NO
+               AND s.SHIFTSTARTDATE >= TRUNC(v_d.LEAVE_DATE)
+               AND s.SHIFTSTARTDATE <  TRUNC(v_d.LEAVE_DATE) + 1
+               AND s.PAYCODENAME = '休息时间';
+            IF v_h_cnt = 0 OR (v_h_exp > 0 AND v_h_sec + 60 < v_h_exp) THEN
+              SELECT COUNT(DISTINCT t.WFCTOTALID), NVL(SUM(t.TIMEINSECONDS), 0)
+                INTO v_h_cnt, v_h_sec
+                FROM vp_totals t
+               WHERE t.PERSONNUM = v_d.EMPLOYEE_NO
+                 AND t.WFCTOTALID IS NOT NULL
+                 AND t.APPLYDATE >= TRUNC(v_d.LEAVE_DATE)
+                 AND t.APPLYDATE <  TRUNC(v_d.LEAVE_DATE) + 1
+                 AND t.PAYCODENAME = '休息时间';
+            END IF;
+            p_actual_state := 'NORMAL';
+            p_actual_done  := (v_h_cnt > 0 AND (v_h_exp <= 0 OR v_h_sec + 60 >= v_h_exp));
+            RETURN;
+          EXCEPTION
+            WHEN OTHERS THEN
+              p_actual_state := 'NOT_VERIFIABLE';
+              RETURN;
+          END;
         END IF;
         IF v_shift_before IS NULL THEN
           p_actual_state := 'NOT_VERIFIABLE';

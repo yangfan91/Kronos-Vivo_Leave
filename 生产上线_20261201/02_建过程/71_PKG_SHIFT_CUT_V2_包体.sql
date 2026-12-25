@@ -16,6 +16,70 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
   --   TRUE  = 排除午休口径（2026-12-18 实测拍板）：上半天藏到用餐结束、下半天从用餐开始藏
   G_USE_MEAL     CONSTANT BOOLEAN := TRUE;
 
+  -- S18 隐藏段写入的 Kronos 排班付码名（与 VIVO_Leave_S18_M6_HideShift.KNX 一致）
+  C_HIDE_PAYCODE CONSTANT VARCHAR2(40) := '休息时间';
+
+  -- 私有：核验 Kronos 是否已写入 HIDE 隐藏付码（先查 VP_PAYCODEEDITSCHD，再兜底 VP_TOTALS）
+  FUNCTION f_verify_hide_paycode(p_emp        IN VARCHAR2,
+                                 p_date       IN DATE,
+                                 p_hide_after IN VARCHAR2,
+                                 p_info       OUT VARCHAR2) RETURN BOOLEAN IS
+    v_hours_txt VARCHAR2(40);
+    v_expect_s  NUMBER := 0;
+    v_cnt       NUMBER := 0;
+    v_sec       NUMBER := 0;
+  BEGIN
+    v_hours_txt := REGEXP_SUBSTR(TRIM(p_hide_after), '[^:]+$', 1, 1);
+    BEGIN
+      v_expect_s := ROUND(TO_NUMBER(v_hours_txt, '9990.99', 'NLS_NUMERIC_CHARACTERS=''.,''') * 3600);
+    EXCEPTION
+      WHEN OTHERS THEN
+        v_expect_s := 0;
+    END;
+
+    BEGIN
+      SELECT COUNT(*), NVL(SUM(s.PCETIMEINSECONDS), 0)
+        INTO v_cnt, v_sec
+        FROM vp_paycodeeditschd s
+       WHERE s.PERSONNUM = p_emp
+         AND s.SHIFTSTARTDATE >= TRUNC(p_date)
+         AND s.SHIFTSTARTDATE <  TRUNC(p_date) + 1
+         AND s.PAYCODENAME = C_HIDE_PAYCODE;
+    EXCEPTION
+      WHEN OTHERS THEN
+        v_cnt := 0;
+        v_sec := 0;
+    END;
+
+    IF v_cnt > 0 AND (v_expect_s <= 0 OR v_sec + 60 >= v_expect_s) THEN
+      p_info := 'SCHD_OK:cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
+      RETURN TRUE;
+    END IF;
+
+    BEGIN
+      SELECT COUNT(DISTINCT t.WFCTOTALID), NVL(SUM(t.TIMEINSECONDS), 0)
+        INTO v_cnt, v_sec
+        FROM vp_totals t
+       WHERE t.PERSONNUM = p_emp
+         AND t.WFCTOTALID IS NOT NULL
+         AND t.APPLYDATE >= TRUNC(p_date)
+         AND t.APPLYDATE <  TRUNC(p_date) + 1
+         AND t.PAYCODENAME = C_HIDE_PAYCODE;
+    EXCEPTION
+      WHEN OTHERS THEN
+        v_cnt := 0;
+        v_sec := 0;
+    END;
+
+    IF v_cnt > 0 AND (v_expect_s <= 0 OR v_sec + 60 >= v_expect_s) THEN
+      p_info := 'TOTALS_OK:cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
+      RETURN TRUE;
+    END IF;
+
+    p_info := 'NOT_FOUND:cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
+    RETURN FALSE;
+  END f_verify_hide_paycode;
+
   -- 私有：员工是否存在于人员主数据视图
   -- 测试环境命中率极低（已定案跨环境差异），不能因此把整批 SHIFT_CUT 判 FAILED。
   FUNCTION f_emp_exists(p_emp IN VARCHAR2) RETURN BOOLEAN IS
@@ -638,19 +702,33 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         END IF;
 
         IF TRIM(r.SHIFT_AFTER) LIKE 'HIDE:%' THEN
-          -- 隐藏段只增加付码记录，当前库内没有能证明 Kronos 已写入的回读字段。
-          -- 保持失败并转人工，禁止把 KNI 已执行等同于远端成功，也避免盲目重发。
-          v_hide := v_hide + 1;
-          UPDATE LEAVE_DAILY_DETAIL
-             SET STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
-                 EXCEPTION_FLAG = 'Y',
-                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
-                   'HIDE写后缺少Kronos事实回读，禁止自动标成功或重发', 1, 4000),
-                 UPDATED_TIME = SYSDATE
-           WHERE DETAIL_ID = r.DETAIL_ID;
-          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
-                  'HIDE未核验，转人工；确认Kronos写入前禁止自动重发', r.SHIFT_AFTER);
-          v_ng := v_ng + 1;
+          -- 隐藏段通过 S18 写入「休息时间」排班付码：实际回读 VP_PAYCODEEDITSCHD / VP_TOTALS 核验。
+          -- 核验通过才标 SUCCESS；未查到则转 RETRY，由后续轮次/M7 核验或重试，不假成功也不直接全量标 FAILED。
+          DECLARE
+            v_hide_info VARCHAR2(200);
+          BEGIN
+            v_hide := v_hide + 1;
+            IF f_verify_hide_paycode(r.EMPLOYEE_NO, r.LEAVE_DATE, r.SHIFT_AFTER, v_hide_info) THEN
+              UPDATE LEAVE_DAILY_DETAIL
+                 SET STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
+                     UPDATED_TIME = SYSDATE
+               WHERE DETAIL_ID = r.DETAIL_ID;
+              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
+                      '隐藏段已核验(Kronos已存在休息时间付码)',
+                      r.SHIFT_AFTER || '|' || v_hide_info);
+              v_ok := v_ok + 1;
+            ELSE
+              UPDATE LEAVE_DAILY_DETAIL
+                 SET STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY,
+                     RETRY_COUNT = NVL(RETRY_COUNT, 0) + 1,
+                     UPDATED_TIME = SYSDATE
+               WHERE DETAIL_ID = r.DETAIL_ID;
+              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_RETRY, p_batch_id, r.RETRY_COUNT,
+                      '隐藏段写后未查到休息时间付码,转RETRY',
+                      r.SHIFT_AFTER || '|' || v_hide_info);
+              v_ng := v_ng + 1;
+            END IF;
+          END;
           CONTINUE;
         END IF;
 
@@ -841,9 +919,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     END LOOP;
 
     COMMIT;
-    IF v_bad > 0 THEN
-      RETURN 'M6V2-RECALC:ERR:generated=' || v_gen || ' failed=' || v_bad;
-    END IF;
+    -- 单行重算失败已置 FAILED + EXCEPTION_FLAG='Y'，不返回 ERR: 避免中断后续 IF4/IF5/IF6；
+    -- 仅顶层致命异常在 WHEN OTHERS 返回 'M6V2-RECALC:ERR:'。
     RETURN 'M6V2-RECALC:gen=' || v_gen || ' fullrestore=' || v_none ||
            ' exists=' || v_has || ' err=' || v_bad;
   EXCEPTION

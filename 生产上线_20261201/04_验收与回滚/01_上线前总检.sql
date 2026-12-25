@@ -6,7 +6,7 @@
 -- ============================================================================
 
 -- ############################################################################
--- §1 对象清单：表 16 张、序列 10 个、触发器 2 个
+-- §1 对象清单：表 17 张、序列 11 个、触发器 2 个
 -- ############################################################################
 SELECT table_name
   FROM user_tables
@@ -16,9 +16,9 @@ SELECT table_name
        'BPM_LEAVE_TYPE_MAP_BAK','BPM_PAYCODE_CFG_BAK','BPM_LEAVE_CFG_SYNC_LOG',
        'LEAVE_RAW_RECORD','LEAVE_EXTRACT_TMP','LEAVE_DAILY_DETAIL',
        'LEAVE_PROCESS_LOG','LEAVE_DOC_STATUS','LEAVE_M5_BASELINE',
-       'LEAVE_BATCH','BPM_LEAVE_STG','LEAVE_IMPORT_STG')
+       'LEAVE_BATCH','BPM_LEAVE_STG','LEAVE_IMPORT_STG','LEAVE_STAGE_ERROR_LOG')
  ORDER BY table_name;
--- 判据：16 行。少哪张回 01_建表 对应脚本补建。
+-- 判据：17 行。少哪张回 01_建表 对应脚本补建。
 
 SELECT sequence_name
   FROM user_sequences
@@ -26,9 +26,9 @@ SELECT sequence_name
        'SEQ_BPM_LEAVE_TYPE_MAP','SEQ_BPM_PAYCODE_CFG','SEQ_BPM_LEAVE_CFG_SYNC_LOG',
        'SEQ_LEAVE_RAW_RECORD','SEQ_LEAVE_EXTRACT_TMP','SEQ_LEAVE_DAILY_DETAIL',
        'SEQ_LEAVE_PROCESS_LOG','SEQ_BPM_LEAVE_STG','SEQ_LEAVE_IMPORT_STG',
-       'SEQ_LEAVE_M5_BASELINE')
+       'SEQ_LEAVE_M5_BASELINE','SEQ_LEAVE_STAGE_ERROR_LOG')
  ORDER BY sequence_name;
--- 判据：10 行
+-- 判据：11 行
 
 SELECT trigger_name, table_name, status
   FROM user_triggers
