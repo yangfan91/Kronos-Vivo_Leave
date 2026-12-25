@@ -25,7 +25,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
          SET BATCH_STATUS = 'FAILED',
              STAGE_CODE   = SUBSTR(p_step, 1, 24),
              FINISH_TIME  = SYSDATE,
-             REMARK       = SUBSTR('[' || p_step || '] ' || p_err, 1, 500)
+             REMARK       = SUBSTR(
+                              '[' || p_step || '] ' || p_err ||
+                              CASE WHEN REMARK IS NOT NULL THEN ' | ' || REMARK ELSE '' END,
+                              1, 500)
        WHERE BATCH_ID = p_batch;
     END IF;
     COMMIT;
