@@ -19,17 +19,22 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
   -- S18 隐藏段写入的 Kronos 排班付码名（与 VIVO_Leave_S18_M6_HideShift.KNX 一致）
   C_HIDE_PAYCODE CONSTANT VARCHAR2(40) := '休息时间';
 
-  -- 私有：核验 Kronos 是否已写入 HIDE 隐藏付码（先查 VP_PAYCODEEDITSCHD，再兜底 VP_TOTALS）
+  -- 私有：精确核验 Kronos 是否已写入指定起点+时长的 HIDE 隐藏付码（先查 VP_PAYCODEEDITSCHD，再兜底 VP_TOTALS）
   FUNCTION f_verify_hide_paycode(p_emp        IN VARCHAR2,
                                  p_date       IN DATE,
                                  p_hide_after IN VARCHAR2,
                                  p_info       OUT VARCHAR2) RETURN BOOLEAN IS
+    v_trim      VARCHAR2(200) := TRIM(p_hide_after);
+    v_start_hm  VARCHAR2(5);
     v_hours_txt VARCHAR2(40);
     v_expect_s  NUMBER := 0;
     v_cnt       NUMBER := 0;
     v_sec       NUMBER := 0;
   BEGIN
-    v_hours_txt := REGEXP_SUBSTR(TRIM(p_hide_after), '[^:]+$', 1, 1);
+    IF REGEXP_LIKE(v_trim, '^HIDE:[0-9]{2}:[0-9]{2}:') THEN
+      v_start_hm := SUBSTR(v_trim, 6, 5);
+    END IF;
+    v_hours_txt := REGEXP_SUBSTR(v_trim, '[^:]+$', 1, 1);
     BEGIN
       v_expect_s := ROUND(TO_NUMBER(v_hours_txt, '9990.99', 'NLS_NUMERIC_CHARACTERS=''.,''') * 3600);
     EXCEPTION
@@ -38,26 +43,28 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     END;
 
     BEGIN
-      SELECT COUNT(*), NVL(SUM(s.PCETIMEINSECONDS), 0)
+      SELECT COUNT(*), NVL(MAX(s.PCETIMEINSECONDS), 0)
         INTO v_cnt, v_sec
         FROM vp_paycodeeditschd s
        WHERE s.PERSONNUM = p_emp
          AND s.SHIFTSTARTDATE >= TRUNC(p_date)
          AND s.SHIFTSTARTDATE <  TRUNC(p_date) + 1
-         AND s.PAYCODENAME = C_HIDE_PAYCODE;
+         AND s.PAYCODENAME = C_HIDE_PAYCODE
+         AND (v_start_hm IS NULL OR TO_CHAR(s.SHIFTSTARTDATE, 'HH24:MI') = v_start_hm)
+         AND (v_expect_s <= 0 OR ABS(s.PCETIMEINSECONDS - v_expect_s) <= 60);
     EXCEPTION
       WHEN OTHERS THEN
         v_cnt := 0;
         v_sec := 0;
     END;
 
-    IF v_cnt > 0 AND (v_expect_s <= 0 OR v_sec + 60 >= v_expect_s) THEN
-      p_info := 'SCHD_OK:cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
+    IF v_cnt > 0 THEN
+      p_info := 'SCHD_OK:hm=' || NVL(v_start_hm, '*') || ',cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
       RETURN TRUE;
     END IF;
 
     BEGIN
-      SELECT COUNT(*), NVL(SUM(g.GRP_SEC), 0)
+      SELECT COUNT(*), NVL(MAX(g.GRP_SEC), 0)
         INTO v_cnt, v_sec
         FROM (SELECT t.WFCTOTALID, MAX(t.TIMEINSECONDS) AS GRP_SEC
                 FROM vp_totals t
@@ -66,19 +73,21 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
                  AND t.APPLYDATE >= TRUNC(p_date)
                  AND t.APPLYDATE <  TRUNC(p_date) + 1
                  AND t.PAYCODENAME = C_HIDE_PAYCODE
-               GROUP BY t.WFCTOTALID) g;
+                 AND (v_start_hm IS NULL OR TO_CHAR(t.STARTDTM, 'HH24:MI') = v_start_hm)
+               GROUP BY t.WFCTOTALID) g
+       WHERE (v_expect_s <= 0 OR ABS(g.GRP_SEC - v_expect_s) <= 60);
     EXCEPTION
       WHEN OTHERS THEN
         v_cnt := 0;
         v_sec := 0;
     END;
 
-    IF v_cnt > 0 AND (v_expect_s <= 0 OR v_sec + 60 >= v_expect_s) THEN
-      p_info := 'TOTALS_OK:cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
+    IF v_cnt > 0 THEN
+      p_info := 'TOTALS_OK:hm=' || NVL(v_start_hm, '*') || ',cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
       RETURN TRUE;
     END IF;
 
-    p_info := 'NOT_FOUND:cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
+    p_info := 'NOT_FOUND:hm=' || NVL(v_start_hm, '*') || ',exp=' || v_expect_s;
     RETURN FALSE;
   END f_verify_hide_paycode;
 
@@ -575,15 +584,30 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
                    ' 请假=' || TO_CHAR(v_as(1), 'HH24:MI') || '-' || TO_CHAR(v_ae(1), 'HH24:MI');
 
         IF G_HIDE_ENABLED THEN
-          -- 阶段B：真下发隐藏段
-          v_ok_auto := v_ok_auto + 1;
-          UPDATE LEAVE_DAILY_DETAIL
-             SET CALC_BASIS  = SUBSTR(v_basis || ' 结论=隐藏段=' || v_after, 1, 4000),
-                 UPDATED_TIME = SYSDATE
-           WHERE DETAIL_ID = r.DETAIL_ID;
-          pr_set_shift_after(r.DETAIL_ID, v_after);
-          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
-                  '隐藏段参数已算出,待KNI下发', v_after);
+          -- 阶段B：写前防重（避免 RETRY 重领时 S18 重复下发同起点同时长隐藏付码）
+          DECLARE
+            v_pre_hide_info VARCHAR2(200);
+          BEGIN
+            v_ok_auto := v_ok_auto + 1;
+            pr_set_shift_after(r.DETAIL_ID, v_after);
+            IF f_verify_hide_paycode(r.EMPLOYEE_NO, r.LEAVE_DATE, v_after, v_pre_hide_info) THEN
+              UPDATE LEAVE_DAILY_DETAIL
+                 SET STATUS       = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
+                     CALC_BASIS   = SUBSTR(v_basis || ' 结论=隐藏段写前防重跳过=' || v_after, 1, 4000),
+                     UPDATED_TIME = SYSDATE
+               WHERE DETAIL_ID = r.DETAIL_ID;
+              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
+                      'S17写前防重:Kronos已存在同起点同时长休息时间付码,跳过S18下发',
+                      v_after || '|' || v_pre_hide_info);
+            ELSE
+              UPDATE LEAVE_DAILY_DETAIL
+                 SET CALC_BASIS   = SUBSTR(v_basis || ' 结论=隐藏段=' || v_after, 1, 4000),
+                     UPDATED_TIME = SYSDATE
+               WHERE DETAIL_ID = r.DETAIL_ID;
+              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
+                      '隐藏段参数已算出,待KNI下发', v_after);
+            END IF;
+          END;
         ELSE
           IF v_full THEN
             -- 阶段A：全日请假走现有删整班链路（行为与第一版一致）
@@ -673,6 +697,51 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         r c_ck%ROWTYPE := v_rows(i);
         v_err_msg VARCHAR2(4000);
       BEGIN
+        IF r.SHIFT_AFTER IS NULL OR TRIM(r.SHIFT_AFTER) = '' THEN
+          v_null_af := v_null_af + 1;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
+                  'SHIFT_AFTER为空,S17未执行,保持PROCESSING待处理', NULL);
+          CONTINUE;
+        END IF;
+
+        IF TRIM(r.SHIFT_AFTER) LIKE 'HOLD%' THEN
+          v_hold := v_hold + 1;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
+                  '部分切割待启用,保持PROCESSING等G_HIDE_ENABLED=TRUE', r.SHIFT_AFTER);
+          CONTINUE;
+        END IF;
+
+        -- HIDE 隐藏段必须在 f_cur_shift 之前核验：
+        -- S18 写入「休息时间」排班付码不删原班次，同日可能出现多段排班，不能被 f_cur_shift 的 MULTIPLE_SHIFTS 提前拦截。
+        IF TRIM(r.SHIFT_AFTER) LIKE 'HIDE:%' THEN
+          DECLARE
+            v_hide_info VARCHAR2(200);
+          BEGIN
+            v_hide := v_hide + 1;
+            IF f_verify_hide_paycode(r.EMPLOYEE_NO, r.LEAVE_DATE, r.SHIFT_AFTER, v_hide_info) THEN
+              UPDATE LEAVE_DAILY_DETAIL
+                 SET STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
+                     UPDATED_TIME = SYSDATE
+               WHERE DETAIL_ID = r.DETAIL_ID;
+              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
+                      '隐藏段已精确核验(起点与时长匹配休息时间付码)',
+                      r.SHIFT_AFTER || '|' || v_hide_info);
+              v_ok := v_ok + 1;
+            ELSE
+              UPDATE LEAVE_DAILY_DETAIL
+                 SET STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY,
+                     RETRY_COUNT = NVL(RETRY_COUNT, 0) + 1,
+                     UPDATED_TIME = SYSDATE
+               WHERE DETAIL_ID = r.DETAIL_ID;
+              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_RETRY, p_batch_id, r.RETRY_COUNT,
+                      '隐藏段写后未查到匹配的休息时间付码,转RETRY',
+                      r.SHIFT_AFTER || '|' || v_hide_info);
+              v_ng := v_ng + 1;
+            END IF;
+          END;
+          CONTINUE;
+        END IF;
+
         v_cur := f_cur_shift(r.EMPLOYEE_NO, r.LEAVE_DATE);
 
         IF v_cur LIKE 'ERR:%' THEN
@@ -686,51 +755,6 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
           pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_RETRY, p_batch_id,
                   r.RETRY_COUNT, 'S19排班查询失败，转重试', v_cur);
           v_ng := v_ng + 1;
-          CONTINUE;
-        END IF;
-
-        IF r.SHIFT_AFTER IS NULL OR TRIM(r.SHIFT_AFTER) = '' THEN
-          v_null_af := v_null_af + 1;
-          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
-                  'SHIFT_AFTER为空,S17未执行,保持PROCESSING待处理', 'current=' || v_cur);
-          CONTINUE;
-        END IF;
-
-        IF TRIM(r.SHIFT_AFTER) LIKE 'HOLD%' THEN
-          v_hold := v_hold + 1;
-          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
-                  '部分切割待启用,保持PROCESSING等G_HIDE_ENABLED=TRUE', r.SHIFT_AFTER);
-          CONTINUE;
-        END IF;
-
-        IF TRIM(r.SHIFT_AFTER) LIKE 'HIDE:%' THEN
-          -- 隐藏段通过 S18 写入「休息时间」排班付码：实际回读 VP_PAYCODEEDITSCHD / VP_TOTALS 核验。
-          -- 核验通过才标 SUCCESS；未查到则转 RETRY，由后续轮次/M7 核验或重试，不假成功也不直接全量标 FAILED。
-          DECLARE
-            v_hide_info VARCHAR2(200);
-          BEGIN
-            v_hide := v_hide + 1;
-            IF f_verify_hide_paycode(r.EMPLOYEE_NO, r.LEAVE_DATE, r.SHIFT_AFTER, v_hide_info) THEN
-              UPDATE LEAVE_DAILY_DETAIL
-                 SET STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
-                     UPDATED_TIME = SYSDATE
-               WHERE DETAIL_ID = r.DETAIL_ID;
-              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
-                      '隐藏段已核验(Kronos已存在休息时间付码)',
-                      r.SHIFT_AFTER || '|' || v_hide_info);
-              v_ok := v_ok + 1;
-            ELSE
-              UPDATE LEAVE_DAILY_DETAIL
-                 SET STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY,
-                     RETRY_COUNT = NVL(RETRY_COUNT, 0) + 1,
-                     UPDATED_TIME = SYSDATE
-               WHERE DETAIL_ID = r.DETAIL_ID;
-              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_RETRY, p_batch_id, r.RETRY_COUNT,
-                      '隐藏段写后未查到休息时间付码,转RETRY',
-                      r.SHIFT_AFTER || '|' || v_hide_info);
-              v_ng := v_ng + 1;
-            END IF;
-          END;
           CONTINUE;
         END IF;
 

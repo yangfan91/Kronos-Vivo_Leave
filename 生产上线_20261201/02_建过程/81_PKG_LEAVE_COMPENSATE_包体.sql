@@ -233,26 +233,32 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
         -- 回读 VP_PAYCODEEDITSCHD / VP_TOTALS 核对真实写入结果，不再盲目返回 NOT_VERIFIABLE
         IF v_d.TASK_TYPE = 'SHIFT_CUT' AND TRIM(NVL(v_shift_after, '')) LIKE 'HIDE:%' THEN
           DECLARE
-            v_h_txt  VARCHAR2(40) := REGEXP_SUBSTR(TRIM(v_shift_after), '[^:]+$', 1, 1);
+            v_h_trim VARCHAR2(200) := TRIM(v_shift_after);
+            v_h_hm   VARCHAR2(5);
+            v_h_txt  VARCHAR2(40) := REGEXP_SUBSTR(v_h_trim, '[^:]+$', 1, 1);
             v_h_exp  NUMBER := 0;
             v_h_cnt  NUMBER := 0;
-            v_h_sec  NUMBER := 0;
           BEGIN
+            IF REGEXP_LIKE(v_h_trim, '^HIDE:[0-9]{2}:[0-9]{2}:') THEN
+              v_h_hm := SUBSTR(v_h_trim, 6, 5);
+            END IF;
             BEGIN
               v_h_exp := ROUND(TO_NUMBER(v_h_txt, '9990.99', 'NLS_NUMERIC_CHARACTERS=''.,''') * 3600);
             EXCEPTION
               WHEN OTHERS THEN v_h_exp := 0;
             END;
-            SELECT COUNT(*), NVL(SUM(s.PCETIMEINSECONDS), 0)
-              INTO v_h_cnt, v_h_sec
+            SELECT COUNT(*)
+              INTO v_h_cnt
               FROM vp_paycodeeditschd s
              WHERE s.PERSONNUM = v_d.EMPLOYEE_NO
                AND s.SHIFTSTARTDATE >= TRUNC(v_d.LEAVE_DATE)
                AND s.SHIFTSTARTDATE <  TRUNC(v_d.LEAVE_DATE) + 1
-               AND s.PAYCODENAME = '休息时间';
-            IF v_h_cnt = 0 OR (v_h_exp > 0 AND v_h_sec + 60 < v_h_exp) THEN
-              SELECT COUNT(*), NVL(SUM(g.GRP_SEC), 0)
-                INTO v_h_cnt, v_h_sec
+               AND s.PAYCODENAME = '休息时间'
+               AND (v_h_hm IS NULL OR TO_CHAR(s.SHIFTSTARTDATE, 'HH24:MI') = v_h_hm)
+               AND (v_h_exp <= 0 OR ABS(s.PCETIMEINSECONDS - v_h_exp) <= 60);
+            IF v_h_cnt = 0 THEN
+              SELECT COUNT(*)
+                INTO v_h_cnt
                 FROM (SELECT t.WFCTOTALID, MAX(t.TIMEINSECONDS) AS GRP_SEC
                         FROM vp_totals t
                        WHERE t.PERSONNUM = v_d.EMPLOYEE_NO
@@ -260,10 +266,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
                          AND t.APPLYDATE >= TRUNC(v_d.LEAVE_DATE)
                          AND t.APPLYDATE <  TRUNC(v_d.LEAVE_DATE) + 1
                          AND t.PAYCODENAME = '休息时间'
-                       GROUP BY t.WFCTOTALID) g;
+                         AND (v_h_hm IS NULL OR TO_CHAR(t.STARTDTM, 'HH24:MI') = v_h_hm)
+                       GROUP BY t.WFCTOTALID) g
+               WHERE (v_h_exp <= 0 OR ABS(g.GRP_SEC - v_h_exp) <= 60);
             END IF;
             p_actual_state := 'NORMAL';
-            p_actual_done  := (v_h_cnt > 0 AND (v_h_exp <= 0 OR v_h_sec + 60 >= v_h_exp));
+            p_actual_done  := (v_h_cnt > 0);
             RETURN;
           EXCEPTION
             WHEN OTHERS THEN
