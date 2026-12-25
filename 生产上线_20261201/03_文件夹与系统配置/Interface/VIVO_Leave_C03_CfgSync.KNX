@@ -1,10 +1,10 @@
 <?xml version='1.0' encoding='utf-8' ?>
 <!-- Connect Link File -->
 <Link>
-<FileFingerprint>[3480059162]</FileFingerprint>
+<FileFingerprint>[2798668573]</FileFingerprint>
 <FullName>[VIVO_Leave_C03_CfgSync.KNX]</FullName>
 <Version>[8.1.7.1378]</Version>
-<Modified>46372</Modified>
+<Modified>46374</Modified>
 <VailidationStamp>1082277603</VailidationStamp>
 <ActiveEmpsOnly>1</ActiveEmpsOnly>
 <ADPBatchNumber>50</ADPBatchNumber>
@@ -33,7 +33,7 @@
 <Delimiter>[,]</Delimiter>
 <VariableFields>
 </VariableFields>
-<SQLQuery>[BEGIN pkg_leave_cfg_sync.sp_sync_from_tbl(&apos;N&apos;); END;]</SQLQuery>
+<SQLQuery>[SELECT pkg_leave_cfg_sync.f_sync_from_tbl(&apos;N&apos;) AS R FROM DUAL]</SQLQuery>
 <SourceProfile></SourceProfile>
 <LinkPassword></LinkPassword>
 <OutputRecords>

@@ -1,10 +1,10 @@
 <?xml version='1.0' encoding='utf-8' ?>
 <!-- Connect Link File -->
 <Link>
-<FileFingerprint>[0640408677]</FileFingerprint>
-<FullName>[D:\Kronos\InterfaceDesigner\VIVO_Leave_S09C_M4_ClearCutDay_new.KNX]</FullName>
+<FileFingerprint>[2257885237]</FileFingerprint>
+<FullName>[VIVO_Leave_S09C_M4_ClearCutDay.KNX]</FullName>
 <Version>[8.1.7.1378]</Version>
-<Modified>46373</Modified>
+<Modified>46374</Modified>
 <VailidationStamp>1169059413</VailidationStamp>
 <ActiveEmpsOnly>1</ActiveEmpsOnly>
 <ADPBatchNumber>50</ADPBatchNumber>
@@ -112,7 +112,7 @@
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
 <UserComment></UserComment>
-<UniqueID>262</UniqueID>
+<UniqueID>222</UniqueID>
 <BatchDataType>3</BatchDataType>
 <ActionDefined>1</ActionDefined>
 <HierarchyName></HierarchyName>
@@ -210,7 +210,7 @@
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
 <UserComment></UserComment>
-<UniqueID>264</UniqueID>
+<UniqueID>223</UniqueID>
 <BatchDataType>3</BatchDataType>
 <ActionDefined>1</ActionDefined>
 <HierarchyName></HierarchyName>
@@ -8431,7 +8431,7 @@
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
 <UserComment></UserComment>
-<UniqueID>269</UniqueID>
+<UniqueID>84</UniqueID>
 <BatchDataType>3</BatchDataType>
 <ActionDefined>1</ActionDefined>
 <HierarchyName></HierarchyName>
@@ -8537,7 +8537,7 @@
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
 <UserComment></UserComment>
-<UniqueID>270</UniqueID>
+<UniqueID>85</UniqueID>
 <BatchDataType>3</BatchDataType>
 <ActionDefined>1</ActionDefined>
 <HierarchyName></HierarchyName>
@@ -8643,7 +8643,7 @@
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
 <UserComment></UserComment>
-<UniqueID>271</UniqueID>
+<UniqueID>86</UniqueID>
 <BatchDataType>3</BatchDataType>
 <ActionDefined>1</ActionDefined>
 <HierarchyName></HierarchyName>
@@ -12208,6 +12208,7 @@
 <SqlText></SqlText>
 <QueryDatabase></QueryDatabase>
 <CalcErrorAction>3</CalcErrorAction>
+<FieldEnabled>0</FieldEnabled>
 <UserComment></UserComment>
 <UniqueID>122</UniqueID>
 <BatchDataType>3</BatchDataType>
@@ -12321,7 +12322,7 @@
 <CalcComment></CalcComment>
 <Delimiter>[,]</Delimiter>
 <PromptText></PromptText>
-<Expanded>0</Expanded>
+<Expanded>1</Expanded>
 <MappedFolderName></MappedFolderName>
 <UserErrorString></UserErrorString>
 <ErrorVariableName></ErrorVariableName>
@@ -12407,7 +12408,7 @@
 <CalcErrorAction>3</CalcErrorAction>
 <FieldEnabled>0</FieldEnabled>
 <UserComment></UserComment>
-<UniqueID>104</UniqueID>
+<UniqueID>124</UniqueID>
 <BatchDataType>3</BatchDataType>
 <FieldID>121</FieldID>
 <NextChild>122</NextChild>
@@ -21951,7 +21952,7 @@
 </LookupTables>
 <InputDelimiter>[,]</InputDelimiter>
 <BatchSuffix>1</BatchSuffix>
-<LastItemID>271</LastItemID>
+<LastItemID>224</LastItemID>
 <LRSName></LRSName>
 <WTKDBVersion>[8.1.7]</WTKDBVersion>
 <XMLRecordBufSize>1</XMLRecordBufSize>

@@ -1,9 +1,9 @@
 <?xml version='1.0' encoding='utf-8' ?>
 <!-- Connect Interface File -->
 <Interface>
-<FileFingerprint>[0873089909]</FileFingerprint>
+<FileFingerprint>[0170369392]</FileFingerprint>
 <Version>[8.1.7.1378]</Version>
-<Modified>46373</Modified>
+<Modified>46381</Modified>
 <FileName>[D:\Kronos\InterfaceDesigner\VIVO_Leave_IF3_CancelWrite.KNI]</FileName>
 <RegisteredFingerprint></RegisteredFingerprint>
 <CurrentFingerprint></CurrentFingerprint>
@@ -115,7 +115,7 @@
 <InterfaceOverrideOptions>0</InterfaceOverrideOptions>
 <StepType>0</StepType>
 <LinkOrCommand>[VIVO_Leave_S07_M3_DeletePayCode.KNX]</LinkOrCommand>
-<LinkValidationStamp>-1010737905</LinkValidationStamp>
+<LinkValidationStamp>-1821198036</LinkValidationStamp>
 <LinkRunOptionsType>
 <RunOptions>
 <LinkConfirm>0</LinkConfirm>
@@ -385,7 +385,7 @@
 <InterfaceOverrideOptions>0</InterfaceOverrideOptions>
 <StepType>0</StepType>
 <LinkOrCommand>[VIVO_Leave_S10_M4_RestoreShift.KNX]</LinkOrCommand>
-<LinkValidationStamp>-1697265535</LinkValidationStamp>
+<LinkValidationStamp>-1315149031</LinkValidationStamp>
 <LinkRunOptionsType>
 <RunOptions>
 <LinkConfirm>0</LinkConfirm>
