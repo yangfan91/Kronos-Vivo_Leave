@@ -210,11 +210,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
     UPDATE LEAVE_BATCH
        SET BATCH_STATUS = p_status,
            FINISH_TIME  = SYSDATE,
-           REMARK       = SUBSTR(
+           REMARK       = SUBSTRB(
                             CASE
                               WHEN REMARK IS NOT NULL AND p_remark IS NOT NULL
-                                THEN p_remark || ' | ' || REMARK
-                              ELSE NVL(p_remark, REMARK)
+                                THEN SUBSTRB(p_remark, 1, 260) || ' | ' || SUBSTRB(REMARK, 1, 230)
+                              ELSE SUBSTRB(NVL(p_remark, REMARK), 1, 500)
                             END, 1, 500)
      WHERE BATCH_ID = p_batch_id;
     COMMIT;
@@ -363,7 +363,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
         END IF;
         pkg_leave_compensate.sp_close_batch(v_batch);
         v_ret := f_close_summary(v_batch);
-        sp_finish_batch(v_batch, 'DONE', SUBSTR(v_ret, 1, 500));
+        sp_finish_batch(v_batch, 'DONE', SUBSTRB(v_ret, 1, 500));
         COMMIT;
         RETURN 'OK:S21:DONE:' || v_ret;
 

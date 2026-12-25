@@ -121,7 +121,7 @@ SELECT STEP_CODE, STATUS, COUNT(*) AS 日志数,
 UPDATE LEAVE_BATCH
    SET BATCH_STATUS = 'FAILED',
        FINISH_TIME  = SYSDATE,
-       REMARK       = SUBSTR('人工置失败(39.3 卡死巡检):' || NVL(REMARK, ''), 1, 500)
+       REMARK       = SUBSTRB('人工置失败(39.3 卡死巡检):' || NVL(REMARK, ''), 1, 500)
  WHERE BATCH_ID = '&待处理的批次号'
    AND BATCH_STATUS = 'RUNNING';
 COMMIT;
