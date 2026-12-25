@@ -70,9 +70,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         -- 写错误日志本身失败不得反杀主流程；将失败告警持久化到 LEAVE_BATCH.REMARK 保留可观测性
         IF p_batch_id IS NOT NULL THEN
           UPDATE LEAVE_BATCH
-             SET REMARK = SUBSTR(NVL(REMARK || ';', '') ||
-                                 'STG错误日志写入失败(DOC=' || SUBSTR(NVL(p_doc_no, 'NULL'), 1, 30) ||
-                                 '):' || v_log_err, 1, 500)
+             SET REMARK = SUBSTRB(
+                            SUBSTRB('STG错误日志写入失败(DOC=' || SUBSTRB(NVL(p_doc_no, 'NULL'), 1, 30) ||
+                                    '):' || v_log_err, 1, 200) ||
+                            CASE WHEN REMARK IS NOT NULL THEN '; ' || SUBSTRB(REMARK, 1, 290) ELSE '' END,
+                            1, 500)
            WHERE BATCH_ID = p_batch_id;
           COMMIT;
         END IF;
