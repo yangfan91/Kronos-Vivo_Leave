@@ -1576,7 +1576,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
             v_prev_ver := 0;
         END;
 
-        -- 2026-12-22 修复 S01 5天滚动重拉复活已取消修改单 Bug:
+        -- 2026-12-22 修复 S01 重复扫描复活已取消修改单 Bug:
         --   必须在 MODIFY->ADD 降级之前完成两道幂等闸门:
         --   1) 同一 (DOC_NO, APPROVE_TIME) 无论曾落库为 ADD/MODIFY/CANCEL 均跳过;
         --   2) 早于库内最新 APPROVE_TIME 的历史旧快照(如已取消单据的第2天修改快照)直接跳过。

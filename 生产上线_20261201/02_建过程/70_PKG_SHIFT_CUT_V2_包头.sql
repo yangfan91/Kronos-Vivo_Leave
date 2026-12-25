@@ -7,7 +7,7 @@ CREATE OR REPLACE PACKAGE pkg_shift_cut_v2 IS
   -- 结果写入 SHIFT_AFTER 供 KNI 取用：
   --   'HIDE:HH24:MI:时长'        单段请假 -> 可自动下发隐藏段（阶段B）
   --   'FULL_CUT'                 请假覆盖整班 -> 走现有删整班链路（阶段A）
-  --   'HOLD:HIDE:HH24:MI:时长'   已算出但开关未开，挂起等启用（阶段A）
+  --   'HOLD:HIDE:HH24:MI:时长'   已算出但开关未开，S19 转 RETRY 等启用（阶段A）
   --   'MANUAL:xxx'               多段/无交集/核验不符/时段不可得 -> FAILED+转人工
   FUNCTION sp_prepare_cut(p_batch_id IN VARCHAR2) RETURN VARCHAR2;
 

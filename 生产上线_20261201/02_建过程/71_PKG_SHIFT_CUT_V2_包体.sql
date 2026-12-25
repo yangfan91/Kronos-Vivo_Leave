@@ -4,8 +4,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
   C_MIN_SEG_MIN CONSTANT NUMBER := 30;
 
   -- ★开关1：隐藏段（部分切割）是否已可下发
-  --   FALSE = 阶段A：全日请假仍走"删整班"，部分请假只算参数写 HOLD 挂起（不改状态）
-  --           —— KNI 的 AmountInTime 映射没配好时必须用这个，否则部分切割明细全卡 RETRY。
+  --   FALSE = 阶段A：全日请假仍走"删整班"，部分请假只算参数写 HOLD，S19 转 RETRY 等启用
+  --           —— KNI 的 AmountInTime 映射没配好时，部分切割不会假成功。
   --   TRUE  = 阶段B：KNI 配好并验收后改 TRUE 重编译，才真下发隐藏段。
   -- 2026-12-17 修复: 生产 IF5 仅配了 S18_M6_HideShift(筛选 SHIFT_AFTER LIKE 'HIDE:%'),
   -- 必须置 TRUE 才下发隐藏段, 否则全日/半天切割均被 S18 跳过。
@@ -19,10 +19,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
   -- S18 隐藏段写入的 Kronos 排班付码名（与 VIVO_Leave_S18_M6_HideShift.KNX 一致）
   C_HIDE_PAYCODE CONSTANT VARCHAR2(40) := '休息时间';
 
-  -- 私有：精确核验 Kronos 是否已写入指定起点+时长的 HIDE 隐藏付码（先查 VP_PAYCODEEDITSCHD，再兜底 VP_TOTALS）
+  -- 私有：核验 HIDE 隐藏付码。
+  -- S17 写前防重允许按员工/日期/起点/时长识别已有旧付码；S19 写后核验必须带
+  -- 本次 S18 写入的 COMMENTTEXT，避免把历史同值付码误认成本次写入。
   FUNCTION f_verify_hide_paycode(p_emp        IN VARCHAR2,
                                  p_date       IN DATE,
                                  p_hide_after IN VARCHAR2,
+                                 p_marker     IN VARCHAR2,
                                  p_info       OUT VARCHAR2) RETURN BOOLEAN IS
     v_trim      VARCHAR2(200) := TRIM(p_hide_after);
     v_start_hm  VARCHAR2(5);
@@ -30,6 +33,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     v_expect_s  NUMBER := 0;
     v_cnt       NUMBER := 0;
     v_sec       NUMBER := 0;
+    v_sql       VARCHAR2(4000);
   BEGIN
     IF REGEXP_LIKE(v_trim, '^HIDE:[0-9]{2}:[0-9]{2}:') THEN
       v_start_hm := SUBSTR(v_trim, 6, 5);
@@ -42,52 +46,87 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         v_expect_s := 0;
     END;
 
+    -- S17 写前防重：旧付码没有本项目标记时仍可按精确起点+时长跳过重复下发。
+    IF TRIM(p_marker) IS NULL THEN
+      BEGIN
+        v_sql :=
+          'SELECT COUNT(*), NVL(MAX(s.PCETIMEINSECONDS), 0) ' ||
+          '  FROM vp_paycodeeditschd s ' ||
+          ' WHERE s.PERSONNUM = :1 ' ||
+          '   AND TRUNC(s.SHIFTSTARTDATE) = TRUNC(:2) ' ||
+          '   AND s.PAYCODENAME = :3 ' ||
+          '   AND (:4 IS NULL OR TO_CHAR(s.SHIFTSTARTDATE, ''HH24:MI'') = :4) ' ||
+          '   AND (:5 <= 0 OR ABS(s.PCETIMEINSECONDS - :5) <= 60)';
+        EXECUTE IMMEDIATE v_sql INTO v_cnt, v_sec
+          USING p_emp, p_date, C_HIDE_PAYCODE, v_start_hm, v_start_hm,
+                v_expect_s, v_expect_s;
+      EXCEPTION
+        WHEN OTHERS THEN
+          p_info := 'NOT_VERIFIABLE:LEGACY_HIDE_QUERY:' || SUBSTR(SQLERRM, 1, 180);
+          RETURN FALSE;
+      END;
+      IF v_cnt > 0 THEN
+        p_info := 'SCHD_EXISTING_OK:hm=' || NVL(v_start_hm, '*') || ',cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
+        RETURN TRUE;
+      END IF;
+
+      -- 写前防重的汇总视图兜底，保持原有跨周期/未汇总路径。
+      BEGIN
+        v_sql :=
+          'SELECT COUNT(*), NVL(MAX(g.GRP_SEC), 0) ' ||
+          '  FROM (SELECT t.WFCTOTALID, MAX(t.TIMEINSECONDS) AS GRP_SEC ' ||
+          '          FROM vp_totals t ' ||
+          '         WHERE t.PERSONNUM = :1 ' ||
+          '           AND t.WFCTOTALID IS NOT NULL ' ||
+          '           AND t.APPLYDATE >= TRUNC(:2) ' ||
+          '           AND t.APPLYDATE < TRUNC(:3) + 1 ' ||
+          '           AND t.PAYCODENAME = :4 ' ||
+          '           AND (:5 IS NULL OR TO_CHAR(t.STARTDTM, ''HH24:MI'') = :5) ' ||
+          '         GROUP BY t.WFCTOTALID) g ' ||
+          ' WHERE (:6 <= 0 OR ABS(g.GRP_SEC - :6) <= 60)';
+        EXECUTE IMMEDIATE v_sql INTO v_cnt, v_sec
+          USING p_emp, p_date, p_date, C_HIDE_PAYCODE, v_start_hm, v_start_hm,
+                v_expect_s, v_expect_s;
+      EXCEPTION
+        WHEN OTHERS THEN
+          p_info := 'NOT_VERIFIABLE:LEGACY_TOTALS_QUERY:' || SUBSTR(SQLERRM, 1, 180);
+          RETURN FALSE;
+      END;
+      IF v_cnt > 0 THEN
+        p_info := 'TOTALS_EXISTING_OK:hm=' || NVL(v_start_hm, '*') || ',cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
+        RETURN TRUE;
+      END IF;
+      p_info := 'NOT_FOUND_EXISTING:hm=' || NVL(v_start_hm, '*') || ',exp=' || v_expect_s;
+      RETURN FALSE;
+    END IF;
+
+    -- S19 写后核验：COMMENTTEXT 通过动态 SQL 读取，避免包编译依赖不同 Kronos 视图版本。
+    -- 视图没有该列时必须返回不可核验，不能退回到宽条件匹配造成假成功。
     BEGIN
-      SELECT COUNT(*), NVL(MAX(s.PCETIMEINSECONDS), 0)
-        INTO v_cnt, v_sec
-        FROM vp_paycodeeditschd s
-       WHERE s.PERSONNUM = p_emp
-         AND s.SHIFTSTARTDATE >= TRUNC(p_date)
-         AND s.SHIFTSTARTDATE <  TRUNC(p_date) + 1
-         AND s.PAYCODENAME = C_HIDE_PAYCODE
-         AND (v_start_hm IS NULL OR TO_CHAR(s.SHIFTSTARTDATE, 'HH24:MI') = v_start_hm)
-         AND (v_expect_s <= 0 OR ABS(s.PCETIMEINSECONDS - v_expect_s) <= 60);
+      v_sql :=
+        'SELECT COUNT(*), NVL(MAX(s.PCETIMEINSECONDS), 0) ' ||
+        '  FROM vp_paycodeeditschd s ' ||
+        ' WHERE s.PERSONNUM = :1 ' ||
+        '   AND TRUNC(s.SHIFTSTARTDATE) = TRUNC(:2) ' ||
+        '   AND s.PAYCODENAME = :3 ' ||
+        '   AND TRIM(s.COMMENTTEXT) = TRIM(:4) ' ||
+        '   AND (:5 IS NULL OR TO_CHAR(s.SHIFTSTARTDATE, ''HH24:MI'') = :5) ' ||
+        '   AND (:6 <= 0 OR ABS(s.PCETIMEINSECONDS - :6) <= 60)';
+      EXECUTE IMMEDIATE v_sql INTO v_cnt, v_sec
+        USING p_emp, p_date, C_HIDE_PAYCODE, p_marker, v_start_hm, v_start_hm,
+              v_expect_s, v_expect_s;
     EXCEPTION
       WHEN OTHERS THEN
-        v_cnt := 0;
-        v_sec := 0;
+        p_info := 'NOT_VERIFIABLE:COMMENTTEXT_QUERY:' || SUBSTR(SQLERRM, 1, 180);
+        RETURN FALSE;
     END;
 
     IF v_cnt > 0 THEN
-      p_info := 'SCHD_OK:hm=' || NVL(v_start_hm, '*') || ',cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
+      p_info := 'SCHD_MARKED_OK:hm=' || NVL(v_start_hm, '*') || ',cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
       RETURN TRUE;
     END IF;
 
-    BEGIN
-      SELECT COUNT(*), NVL(MAX(g.GRP_SEC), 0)
-        INTO v_cnt, v_sec
-        FROM (SELECT t.WFCTOTALID, MAX(t.TIMEINSECONDS) AS GRP_SEC
-                FROM vp_totals t
-               WHERE t.PERSONNUM = p_emp
-                 AND t.WFCTOTALID IS NOT NULL
-                 AND t.APPLYDATE >= TRUNC(p_date)
-                 AND t.APPLYDATE <  TRUNC(p_date) + 1
-                 AND t.PAYCODENAME = C_HIDE_PAYCODE
-                 AND (v_start_hm IS NULL OR TO_CHAR(t.STARTDTM, 'HH24:MI') = v_start_hm)
-               GROUP BY t.WFCTOTALID) g
-       WHERE (v_expect_s <= 0 OR ABS(g.GRP_SEC - v_expect_s) <= 60);
-    EXCEPTION
-      WHEN OTHERS THEN
-        v_cnt := 0;
-        v_sec := 0;
-    END;
-
-    IF v_cnt > 0 THEN
-      p_info := 'TOTALS_OK:hm=' || NVL(v_start_hm, '*') || ',cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
-      RETURN TRUE;
-    END IF;
-
-    p_info := 'NOT_FOUND:hm=' || NVL(v_start_hm, '*') || ',exp=' || v_expect_s;
+    p_info := 'NOT_FOUND_MARKED:hm=' || NVL(v_start_hm, '*') || ',exp=' || v_expect_s || ',marker=' || SUBSTR(p_marker, 1, 80);
     RETURN FALSE;
   END f_verify_hide_paycode;
 
@@ -598,7 +637,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
           BEGIN
             v_ok_auto := v_ok_auto + 1;
             pr_set_shift_after(r.DETAIL_ID, v_after);
-            IF f_verify_hide_paycode(r.EMPLOYEE_NO, r.LEAVE_DATE, v_after, v_pre_hide_info) THEN
+            IF f_verify_hide_paycode(r.EMPLOYEE_NO, r.LEAVE_DATE, v_after,
+                                     NULL,
+                                     v_pre_hide_info) THEN
               UPDATE LEAVE_DAILY_DETAIL
                  SET STATUS       = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
                      CALC_BASIS   = SUBSTR(v_basis || ' 结论=隐藏段写前防重跳过=' || v_after, 1, 4000),
@@ -626,7 +667,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
              WHERE DETAIL_ID = r.DETAIL_ID;
             pr_set_shift_after(r.DETAIL_ID, 'FULL_CUT');
           ELSE
-            -- 阶段A：部分请假只算参数，写 HOLD 挂起（不改状态、不判失败）
+            -- 阶段A：部分请假只算参数，写 HOLD；S19 统一转 RETRY，避免 PROCESSING 悬挂
             v_hold := v_hold + 1;
             UPDATE LEAVE_DAILY_DETAIL
                SET CALC_BASIS  = SUBSTR(v_basis || ' 结论=部分切割待启用 ' || v_after, 1, 4000),
@@ -707,15 +748,31 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
       BEGIN
         IF r.SHIFT_AFTER IS NULL OR TRIM(r.SHIFT_AFTER) = '' THEN
           v_null_af := v_null_af + 1;
-          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
-                  'SHIFT_AFTER为空,S17未执行,保持PROCESSING待处理', NULL);
+          v_ng := v_ng + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY,
+                 RETRY_COUNT = NVL(RETRY_COUNT, 0) + 1,
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   'SHIFT_AFTER为空，S17未完成，转RETRY', 1, 4000),
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_RETRY, p_batch_id, r.RETRY_COUNT,
+                  'SHIFT_AFTER为空,S17未完成,转RETRY', NULL);
           CONTINUE;
         END IF;
 
         IF TRIM(r.SHIFT_AFTER) LIKE 'HOLD%' THEN
           v_hold := v_hold + 1;
-          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
-                  '部分切割待启用,保持PROCESSING等G_HIDE_ENABLED=TRUE', r.SHIFT_AFTER);
+          v_ng := v_ng + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY,
+                 RETRY_COUNT = NVL(RETRY_COUNT, 0) + 1,
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   '部分切割开关未启用，转RETRY等待G_HIDE_ENABLED=TRUE', 1, 4000),
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_RETRY, p_batch_id, r.RETRY_COUNT,
+                  '部分切割开关未启用,转RETRY等待G_HIDE_ENABLED=TRUE', r.SHIFT_AFTER);
           CONTINUE;
         END IF;
 
@@ -726,13 +783,15 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
             v_hide_info VARCHAR2(200);
           BEGIN
             v_hide := v_hide + 1;
-            IF f_verify_hide_paycode(r.EMPLOYEE_NO, r.LEAVE_DATE, r.SHIFT_AFTER, v_hide_info) THEN
+            IF f_verify_hide_paycode(r.EMPLOYEE_NO, r.LEAVE_DATE, r.SHIFT_AFTER,
+                                     p_batch_id || '/' || r.DETAIL_ID,
+                                     v_hide_info) THEN
               UPDATE LEAVE_DAILY_DETAIL
                  SET STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
                      UPDATED_TIME = SYSDATE
                WHERE DETAIL_ID = r.DETAIL_ID;
               pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
-                      '隐藏段已精确核验(起点与时长匹配休息时间付码)',
+                      '隐藏段已按本次 COMMENTTEXT 标记核验(起点与时长匹配休息时间付码)',
                       r.SHIFT_AFTER || '|' || v_hide_info);
               v_ok := v_ok + 1;
             ELSE
@@ -788,8 +847,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
           END IF;
         ELSE
           v_null_af := v_null_af + 1;
-          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
-                  'SHIFT_AFTER格式未识别,保持PROCESSING', r.SHIFT_AFTER);
+          v_ng := v_ng + 1;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   'SHIFT_AFTER格式未识别，无法安全核验，转人工', 1, 4000),
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  'SHIFT_AFTER格式未识别,已标记失败并转人工', r.SHIFT_AFTER);
         END IF;
 
       EXCEPTION
