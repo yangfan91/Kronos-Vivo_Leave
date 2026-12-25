@@ -150,7 +150,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_full_day IS
     -- 原班（B3 用）
     BEGIN
       SELECT SHIFT_BEFORE INTO v_shift
-        FROM LEAVE_DAILY_DETAIL
+        FROM LEAVE_TASK_SHIFT_EXT
        WHERE DETAIL_ID = v_orig;
     EXCEPTION
       WHEN OTHERS THEN v_shift := NULL;
@@ -266,9 +266,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_full_day IS
 
         IF v_check = 'Y' THEN
           -- ① 打标 CANCEL_PAYCODE（清目标，确保 S07 取数 0 行）
+          UPDATE LEAVE_TASK_VERIFY_EXT
+             SET TARGET_TIME  = NULL,
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = v_id
+             AND STEP_CODE = 'M3';
           UPDATE LEAVE_DAILY_DETAIL
-             SET M3_TARGET_TIME = NULL,
-                 UPDATED_TIME   = SYSDATE
+             SET UPDATED_TIME = SYSDATE
            WHERE DETAIL_ID = v_id;
           pr_tag(v_id, v_id);
 
@@ -313,10 +317,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_full_day IS
             pr_log2(v_id, 'FAILED', p_batch_id,
                     '全删路由异常:' || SUBSTR(SQLERRM, 1, 300) || ',回退精确删', 'ERR');
             -- 清掉可能的半成品标记，保证 S06 能重新领取
-            UPDATE LEAVE_DAILY_DETAIL
-               SET M3_TARGET_TIME = NULL, UPDATED_TIME = SYSDATE
+            UPDATE LEAVE_TASK_VERIFY_EXT
+               SET TARGET_TIME = NULL, UPDATED_TIME = SYSDATE
              WHERE DETAIL_ID = v_id
-               AND STATUS = PKG_LEAVE_CONST.C_STATUS_PENDING;
+               AND STEP_CODE = 'M3'
+               AND EXISTS (SELECT 1 FROM LEAVE_DAILY_DETAIL d
+                            WHERE d.DETAIL_ID = v_id
+                              AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_PENDING);
           EXCEPTION WHEN OTHERS THEN NULL;
           END;
       END;

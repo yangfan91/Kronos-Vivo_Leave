@@ -62,16 +62,21 @@ SELECT COUNT(*) AS 错误行数
 -- 判据：0
 
 -- ############################################################################
--- §3 关键列：基线/状态列必须齐（包体会直接引用，缺一列就 ORA-00904）
+-- §3 关键扩展表与兼容视图：垂直拆表后核对列与班次列位于独立扩展表（缺一即 ORA-00942）
 -- ############################################################################
-SELECT column_name, data_type, data_length
+SELECT table_name, COUNT(*) AS 列数
   FROM user_tab_columns
- WHERE table_name = 'LEAVE_DAILY_DETAIL'
-   AND column_name IN ('M3_TARGET_IDS','M3_TARGET_TIME','M3_BASELINE_IDS','M3_BASELINE_SUM',
-                       'M3_VERIFY_RESULT','M4_BASELINE',
-                       'M5_BASELINE_IDS','M5_BASELINE_CNT','M5_BASELINE_TIME','M5_VERIFY_RESULT')
- ORDER BY column_name;
--- 判据：10 行（M3/M4 六列 + M5 四列）
+ WHERE table_name IN ('LEAVE_TASK_VERIFY_EXT', 'LEAVE_TASK_SHIFT_EXT')
+ GROUP BY table_name
+ ORDER BY table_name;
+-- 判据：LEAVE_TASK_SHIFT_EXT 5 列 / LEAVE_TASK_VERIFY_EXT 10 列
+
+SELECT object_name, object_type, status
+  FROM user_objects
+ WHERE object_name IN ('V_LEAVE_DAILY_DETAIL_FULL', 'V_LEAVE_DAILY_OVERVIEW',
+                       'V_LEAVE_TASK_PAYCODE', 'V_LEAVE_TASK_SHIFT')
+ ORDER BY object_name;
+-- 判据：4 行，status 全 VALID
 
 SELECT table_name, COUNT(*) AS 列数
   FROM user_tab_columns

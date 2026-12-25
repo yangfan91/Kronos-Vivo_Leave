@@ -53,6 +53,89 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
   END pr_log;
 
   -- --------------------------------------------------------------------------
+  -- 扩展表写入辅助:核对扩展表(LEAVE_TASK_VERIFY_EXT) 与 班次扩展表(LEAVE_TASK_SHIFT_EXT)
+  -- --------------------------------------------------------------------------
+  PROCEDURE pr_set_verify_result(p_detail_id IN NUMBER,
+                                 p_step_code IN VARCHAR2,
+                                 p_result    IN VARCHAR2) IS
+  BEGIN
+    MERGE INTO LEAVE_TASK_VERIFY_EXT t
+    USING (SELECT p_detail_id AS DETAIL_ID,
+                  p_step_code AS STEP_CODE,
+                  SUBSTR(p_result, 1, 500) AS VERIFY_RESULT
+             FROM DUAL) s
+       ON (t.DETAIL_ID = s.DETAIL_ID)
+    WHEN MATCHED THEN
+      UPDATE SET t.STEP_CODE     = s.STEP_CODE,
+                 t.VERIFY_RESULT = s.VERIFY_RESULT,
+                 t.UPDATED_TIME  = SYSDATE
+    WHEN NOT MATCHED THEN
+      INSERT (DETAIL_ID, STEP_CODE, VERIFY_RESULT, CREATED_TIME, UPDATED_TIME)
+      VALUES (s.DETAIL_ID, s.STEP_CODE, s.VERIFY_RESULT, SYSDATE, SYSDATE);
+  END pr_set_verify_result;
+
+  PROCEDURE pr_save_verify_ext(p_detail_id   IN NUMBER,
+                               p_step_code   IN VARCHAR2,
+                               p_target_ids  IN VARCHAR2 DEFAULT NULL,
+                               p_target_time IN VARCHAR2 DEFAULT NULL,
+                               p_base_ids    IN VARCHAR2 DEFAULT NULL,
+                               p_base_cnt    IN NUMBER   DEFAULT NULL,
+                               p_base_time   IN NUMBER   DEFAULT NULL,
+                               p_result      IN VARCHAR2 DEFAULT NULL) IS
+  BEGIN
+    MERGE INTO LEAVE_TASK_VERIFY_EXT t
+    USING (SELECT p_detail_id AS DETAIL_ID,
+                  p_step_code AS STEP_CODE,
+                  SUBSTR(p_target_ids, 1, 1000) AS TARGET_IDS,
+                  p_target_time                 AS TARGET_TIME,
+                  p_base_ids                    AS BASELINE_IDS,
+                  p_base_cnt                    AS BASELINE_CNT,
+                  p_base_time                   AS BASELINE_TIME,
+                  SUBSTR(p_result, 1, 500)      AS VERIFY_RESULT
+             FROM DUAL) s
+       ON (t.DETAIL_ID = s.DETAIL_ID)
+    WHEN MATCHED THEN
+      UPDATE SET t.STEP_CODE     = s.STEP_CODE,
+                 t.TARGET_IDS    = s.TARGET_IDS,
+                 t.TARGET_TIME   = s.TARGET_TIME,
+                 t.BASELINE_IDS  = s.BASELINE_IDS,
+                 t.BASELINE_CNT  = s.BASELINE_CNT,
+                 t.BASELINE_TIME = s.BASELINE_TIME,
+                 t.VERIFY_RESULT = s.VERIFY_RESULT,
+                 t.UPDATED_TIME  = SYSDATE
+    WHEN NOT MATCHED THEN
+      INSERT (DETAIL_ID, STEP_CODE, TARGET_IDS, TARGET_TIME,
+              BASELINE_IDS, BASELINE_CNT, BASELINE_TIME, VERIFY_RESULT,
+              CREATED_TIME, UPDATED_TIME)
+      VALUES (s.DETAIL_ID, s.STEP_CODE, s.TARGET_IDS, s.TARGET_TIME,
+              s.BASELINE_IDS, s.BASELINE_CNT, s.BASELINE_TIME, s.VERIFY_RESULT,
+              SYSDATE, SYSDATE);
+  END pr_save_verify_ext;
+
+  PROCEDURE pr_set_shift_ext(p_detail_id    IN NUMBER,
+                             p_shift_before IN VARCHAR2,
+                             p_shift_after  IN VARCHAR2,
+                             p_upd_before   IN BOOLEAN DEFAULT FALSE,
+                             p_upd_after    IN BOOLEAN DEFAULT FALSE) IS
+    v_ub VARCHAR2(1) := CASE WHEN p_upd_before THEN 'Y' ELSE 'N' END;
+    v_ua VARCHAR2(1) := CASE WHEN p_upd_after  THEN 'Y' ELSE 'N' END;
+  BEGIN
+    MERGE INTO LEAVE_TASK_SHIFT_EXT t
+    USING (SELECT p_detail_id AS DETAIL_ID FROM DUAL) s
+       ON (t.DETAIL_ID = s.DETAIL_ID)
+    WHEN MATCHED THEN
+      UPDATE SET t.SHIFT_BEFORE = CASE WHEN v_ub = 'Y' THEN p_shift_before ELSE t.SHIFT_BEFORE END,
+                 t.SHIFT_AFTER  = CASE WHEN v_ua = 'Y' THEN p_shift_after  ELSE t.SHIFT_AFTER  END,
+                 t.UPDATED_TIME = SYSDATE
+    WHEN NOT MATCHED THEN
+      INSERT (DETAIL_ID, SHIFT_BEFORE, SHIFT_AFTER, CREATED_TIME, UPDATED_TIME)
+      VALUES (s.DETAIL_ID,
+              CASE WHEN v_ub = 'Y' THEN p_shift_before ELSE NULL END,
+              CASE WHEN v_ua = 'Y' THEN p_shift_after  ELSE NULL END,
+              SYSDATE, SYSDATE);
+  END pr_set_shift_ext;
+
+  -- --------------------------------------------------------------------------
   -- 步骤编码 → 任务类型
   -- --------------------------------------------------------------------------
   FUNCTION pr_task_type(p_step_code IN VARCHAR2) RETURN VARCHAR2 IS
@@ -592,11 +675,12 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                AND (v_vpay IS NULL OR t.PAYCODENAME = v_vpay)
              GROUP BY t.WFCTOTALID) g;
 
-    UPDATE LEAVE_DAILY_DETAIL
-       SET M5_BASELINE_IDS  = v_ids,
-           M5_BASELINE_CNT  = v_cnt,
-           M5_BASELINE_TIME = v_seconds
-     WHERE DETAIL_ID = p_detail_id;
+    pr_save_verify_ext(p_detail_id => p_detail_id,
+                       p_step_code => 'M5',
+                       p_base_ids  => v_ids,
+                       p_base_cnt  => v_cnt,
+                       p_base_time => v_seconds,
+                       p_result    => NULL);
 
     INSERT INTO LEAVE_M5_BASELINE
         (BASELINE_ID, DETAIL_ID, BATCH_ID, EMPLOYEE_NO, LEAVE_DATE,
@@ -666,9 +750,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       p_ok     := FALSE;
       p_reason := '未定位到本次待撤销的付码发生,无法核对删除结果,转人工';
       p_verify := 'M3V=NO_TARGET';
-      UPDATE LEAVE_DAILY_DETAIL
-         SET M3_VERIFY_RESULT = SUBSTR(p_verify || ';' || p_reason, 1, 500)
-       WHERE DETAIL_ID = p_detail_id;
+      pr_set_verify_result(p_detail_id, 'M3', p_verify || ';' || p_reason);
       RETURN;
     END IF;
 
@@ -714,9 +796,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                     ROUND(GREATEST(NVL(p_base_sum, 0) - v_expect, 0) / 3600, 2) || 'h';
       END IF;
 
-      UPDATE LEAVE_DAILY_DETAIL
-         SET M3_VERIFY_RESULT = SUBSTR(p_verify || ';' || p_reason, 1, 500)
-       WHERE DETAIL_ID = p_detail_id;
+      pr_set_verify_result(p_detail_id, 'M3', p_verify || ';' || p_reason);
       RETURN;
     END IF;
 
@@ -807,9 +887,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END IF;
     END IF;
 
-    UPDATE LEAVE_DAILY_DETAIL
-       SET M3_VERIFY_RESULT = SUBSTR(p_verify || ';' || p_reason, 1, 500)
-     WHERE DETAIL_ID = p_detail_id;
+    pr_set_verify_result(p_detail_id, 'M3', p_verify || ';' || p_reason);
   EXCEPTION
     WHEN OTHERS THEN
       p_ok        := FALSE;
@@ -860,9 +938,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                   NVL(v_names, v_ids) || ')';
     END IF;
 
-    UPDATE LEAVE_DAILY_DETAIL
-       SET M3_VERIFY_RESULT = SUBSTR(p_verify || ';' || p_reason, 1, 500)
-     WHERE DETAIL_ID = p_detail_id;
+    pr_set_verify_result(p_detail_id, 'M4', p_verify || ';' || p_reason);
   EXCEPTION
     WHEN OTHERS THEN
       p_ok     := FALSE;
@@ -1078,8 +1154,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     v_shift_snapshot VARCHAR2(200);
     v_shift_src      VARCHAR2(100);   -- 快照来源,写日志便于排查(2026-11-11)
     v_cut_shift      VARCHAR2(200);   -- 同人同日 SHIFT_CUT 任务记录的切割前快照
+    v_d_shift_before VARCHAR2(200);   -- 本明细扩展表上的 SHIFT_BEFORE
+    v_new_detail_id  NUMBER(12);
   BEGIN
     SELECT * INTO v_d FROM LEAVE_DAILY_DETAIL WHERE DETAIL_ID = p_detail_id FOR UPDATE;
+    SELECT MAX(SHIFT_BEFORE) INTO v_d_shift_before
+      FROM LEAVE_TASK_SHIFT_EXT
+     WHERE DETAIL_ID = p_detail_id;
 
     -- 状态机守卫(2026-11-04 修正):SUCCESS 是终态,不允许被改写
     -- 背景:10/28 误判 SUCCESS 后,10/29 又被登记为 FAILED,状态在 SUCCESS/FAILED 之间跳动,
@@ -1118,15 +1199,19 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
             (DETAIL_ID, BATCH_ID, DOC_NO, DOC_VERSION, EMPLOYEE_NO, LEAVE_DATE,
              TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE,
              ACT_START, ACT_END, ACT_DURATION,
-             CALC_BASIS, SHIFT_BEFORE, STATUS)
+             CALC_BASIS, STATUS)
         VALUES
             (SEQ_LEAVE_DAILY_DETAIL.NEXTVAL, v_d.BATCH_ID, v_d.DOC_NO, v_d.DOC_VERSION,
              v_d.EMPLOYEE_NO, v_d.LEAVE_DATE,
              PKG_LEAVE_CONST.C_TASK_SHIFT_CUT, v_d.ACTION_ORDER, v_d.KRONOS_PAYCODE,
              v_d.ACT_START, v_d.ACT_END, v_d.ACT_DURATION,
              '{"derive":"WRITE_PAYCODE成功派生班次切割任务(需求6.5)","src_detail":' || v_d.DETAIL_ID || '}',
-             v_shift_snapshot,
-             PKG_LEAVE_CONST.C_STATUS_PENDING);
+             PKG_LEAVE_CONST.C_STATUS_PENDING)
+        RETURNING DETAIL_ID INTO v_new_detail_id;
+
+        IF v_shift_snapshot IS NOT NULL THEN
+          pr_set_shift_ext(v_new_detail_id, v_shift_snapshot, NULL, TRUE, FALSE);
+        END IF;
       END IF;
 
       -- 需求5:取消付码成功 → 派生还原班次任务
@@ -1144,8 +1229,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
         --   ③ 此刻当前有效班次 pr_shift_snapshot(deletedsw=0)
         --   ④ 当天已删的上班类型班次 pr_shift_deleted_snapshot(deletedsw=1 且 shifttypeid=1)
         -- 四级都取不到才是真的无法还原:写痕迹、转人工。
-        IF v_d.SHIFT_BEFORE IS NOT NULL AND REGEXP_INSTR(v_d.SHIFT_BEFORE, '^[0-9]+$') > 0 THEN
-          v_shift_snapshot := v_d.SHIFT_BEFORE;
+        IF v_d_shift_before IS NOT NULL AND REGEXP_INSTR(v_d_shift_before, '^[0-9]+$') > 0 THEN
+          v_shift_snapshot := v_d_shift_before;
           v_shift_src      := '本明细SHIFT_BEFORE';
         ELSE
           v_shift_snapshot := NULL;
@@ -1153,13 +1238,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
 
           -- ② 切割前快照(同人同日班次切割任务记录的原班次)
           BEGIN
-            SELECT MAX(SHIFT_BEFORE) INTO v_cut_shift
-              FROM LEAVE_DAILY_DETAIL
-             WHERE EMPLOYEE_NO = v_d.EMPLOYEE_NO
-               AND TRUNC(LEAVE_DATE) = TRUNC(v_d.LEAVE_DATE)
-               AND TASK_TYPE   = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
-               AND SHIFT_BEFORE IS NOT NULL
-               AND REGEXP_INSTR(SHIFT_BEFORE, '^[0-9]+$') > 0;
+            SELECT MAX(s.SHIFT_BEFORE) INTO v_cut_shift
+              FROM LEAVE_DAILY_DETAIL d
+              JOIN LEAVE_TASK_SHIFT_EXT s ON s.DETAIL_ID = d.DETAIL_ID
+             WHERE d.EMPLOYEE_NO = v_d.EMPLOYEE_NO
+               AND TRUNC(d.LEAVE_DATE) = TRUNC(v_d.LEAVE_DATE)
+               AND d.TASK_TYPE   = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
+               AND s.SHIFT_BEFORE IS NOT NULL
+               AND REGEXP_INSTR(s.SHIFT_BEFORE, '^[0-9]+$') > 0;
             IF v_cut_shift IS NOT NULL AND REGEXP_INSTR(v_cut_shift, '^[0-9]+$') > 0 THEN
               v_shift_snapshot := v_cut_shift;
               v_shift_src      := 'SHIFT_CUT切割前快照';
@@ -1190,8 +1276,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
           END IF;
 
           IF v_shift_snapshot IS NOT NULL THEN
+            pr_set_shift_ext(p_detail_id, v_shift_snapshot, NULL, TRUE, FALSE);
             UPDATE LEAVE_DAILY_DETAIL
-               SET SHIFT_BEFORE = v_shift_snapshot, UPDATED_TIME = SYSDATE
+               SET UPDATED_TIME = SYSDATE
              WHERE DETAIL_ID = p_detail_id;
           END IF;
         END IF;
@@ -1238,27 +1325,32 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
             INSERT INTO LEAVE_DAILY_DETAIL
                 (DETAIL_ID, BATCH_ID, DOC_NO, DOC_VERSION, EMPLOYEE_NO, LEAVE_DATE,
                  TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE, REF_DETAIL_ID,
-                 CALC_BASIS, SHIFT_BEFORE, SHIFT_AFTER, STATUS)
+                 CALC_BASIS, STATUS)
             VALUES
                 (SEQ_LEAVE_DAILY_DETAIL.NEXTVAL, v_d.BATCH_ID, v_d.DOC_NO, v_d.DOC_VERSION,
                  v_d.EMPLOYEE_NO, v_d.LEAVE_DATE,
                  PKG_LEAVE_CONST.C_TASK_RESTORE_SHIFT, v_d.ACTION_ORDER, v_d.KRONOS_PAYCODE,
                  v_d.DETAIL_ID,
                  '{"derive":"CANCEL_PAYCODE休息日无排班跳过还原","src_detail":' || v_d.DETAIL_ID || '}',
-                 NULL, 'SKIP:休息日无排班', PKG_LEAVE_CONST.C_STATUS_SUCCESS);
+                 PKG_LEAVE_CONST.C_STATUS_SUCCESS)
+            RETURNING DETAIL_ID INTO v_new_detail_id;
+            pr_set_shift_ext(v_new_detail_id, NULL, 'SKIP:休息日无排班', TRUE, TRUE);
           ELSE
             INSERT INTO LEAVE_DAILY_DETAIL
                 (DETAIL_ID, BATCH_ID, DOC_NO, DOC_VERSION, EMPLOYEE_NO, LEAVE_DATE,
                  TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE, REF_DETAIL_ID,
-                 CALC_BASIS, SHIFT_BEFORE, STATUS)
+                 CALC_BASIS, STATUS)
             VALUES
                 (SEQ_LEAVE_DAILY_DETAIL.NEXTVAL, v_d.BATCH_ID, v_d.DOC_NO, v_d.DOC_VERSION,
                  v_d.EMPLOYEE_NO, v_d.LEAVE_DATE,
                  PKG_LEAVE_CONST.C_TASK_RESTORE_SHIFT, v_d.ACTION_ORDER, v_d.KRONOS_PAYCODE,
                  v_d.DETAIL_ID,
                  '{"derive":"CANCEL_PAYCODE成功派生班次还原任务(需求5)","src_detail":' || v_d.DETAIL_ID || '}',
-                 v_shift_snapshot,
-                 PKG_LEAVE_CONST.C_STATUS_PENDING);
+                 PKG_LEAVE_CONST.C_STATUS_PENDING)
+            RETURNING DETAIL_ID INTO v_new_detail_id;
+            IF v_shift_snapshot IS NOT NULL THEN
+              pr_set_shift_ext(v_new_detail_id, v_shift_snapshot, NULL, TRUE, FALSE);
+            END IF;
           END IF;
         END;
       END IF;
@@ -1554,9 +1646,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
       END IF;
     END IF;
 
-    UPDATE LEAVE_DAILY_DETAIL
-       SET M5_VERIFY_RESULT = SUBSTR(p_verify || ';' || p_reason, 1, 500)
-     WHERE DETAIL_ID = p_detail_id;
+    pr_set_verify_result(p_detail_id, 'M5', p_verify || ';' || p_reason);
   EXCEPTION
     WHEN OTHERS THEN
       p_ok        := FALSE;
@@ -1591,15 +1681,19 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     TYPE t_decided_tab IS TABLE OF BOOLEAN INDEX BY PLS_INTEGER;
     v_decided     t_decided_tab;
     CURSOR c_kni_write IS
-      SELECT DETAIL_ID, EMPLOYEE_NO, KRONOS_PAYCODE, LEAVE_DATE,
-             ACT_DURATION, M5_BASELINE_IDS, M5_BASELINE_TIME
-        FROM LEAVE_DAILY_DETAIL
-       WHERE BATCH_ID = p_batch_id
-         AND TASK_TYPE = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
-         AND STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
-         AND EXCEPTION_FLAG = 'N'
-       ORDER BY EMPLOYEE_NO, LEAVE_DATE, ACTION_ORDER, DETAIL_ID
-       FOR UPDATE SKIP LOCKED;
+      SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.KRONOS_PAYCODE, d.LEAVE_DATE,
+             d.ACT_DURATION,
+             v.BASELINE_IDS  AS M5_BASELINE_IDS,
+             v.BASELINE_TIME AS M5_BASELINE_TIME
+        FROM LEAVE_DAILY_DETAIL d
+        LEFT JOIN LEAVE_TASK_VERIFY_EXT v
+          ON v.DETAIL_ID = d.DETAIL_ID AND v.STEP_CODE = 'M5'
+       WHERE d.BATCH_ID = p_batch_id
+         AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
+         AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
+         AND d.EXCEPTION_FLAG = 'N'
+       ORDER BY d.EMPLOYEE_NO, d.LEAVE_DATE, d.ACTION_ORDER, d.DETAIL_ID
+       FOR UPDATE OF d.STATUS SKIP LOCKED;
     TYPE t_kni_write_tab IS TABLE OF c_kni_write%ROWTYPE;
     v_rows t_kni_write_tab;
     v_ok_cnt   NUMBER := 0;
@@ -2018,14 +2112,17 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
              -- 否则"从未写过"会被误判成"已删"
              AND NVL(s.DETAIL_ID, 0) <> NVL(r.ORIG_ID, -1);
           IF v_wtid > 0 THEN
+            pr_save_verify_ext(p_detail_id   => r.DETAIL_ID,
+                               p_step_code   => 'M3',
+                               p_target_ids  => NULL,
+                               p_target_time => NULL,
+                               p_base_ids    => NULL,
+                               p_base_cnt    => NULL,
+                               p_base_time   => 0,
+                               p_result      => 'M3V=NO_TARGET;SUSPECT_ALREADY_DELETED');
             UPDATE LEAVE_DAILY_DETAIL
-               SET M3_TARGET_IDS    = NULL,
-                   M3_TARGET_TIME   = NULL,
-                   M3_BASELINE_IDS  = NULL,
-                   M3_BASELINE_SUM  = 0,
-                   M3_VERIFY_RESULT = 'M3V=NO_TARGET;SUSPECT_ALREADY_DELETED',
-                   STATUS           = PKG_LEAVE_CONST.C_STATUS_PROCESSING,
-                   UPDATED_TIME     = SYSDATE
+               SET STATUS       = PKG_LEAVE_CONST.C_STATUS_PROCESSING,
+                   UPDATED_TIME = SYSDATE
              WHERE DETAIL_ID = r.DETAIL_ID;
             pr_log(r.DETAIL_ID, C_STEP_M3, PKG_LEAVE_CONST.C_STATUS_PROCESSING,
                    p_batch_id, r.RETRY_COUNT,
@@ -2045,9 +2142,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                                      WHEN 'AMBIGUOUS'     THEN '当日该付码存在多次发生且缺少发生时刻,无法确定撤销哪一次,转人工(需求4)'
                                      ELSE '定位目标发生失败:' || v_state
                                    END, 1, 4000),
-                 M3_VERIFY_RESULT = SUBSTR('M3V=NO_RESOLVE;STATE=' || v_state, 1, 500),
                  UPDATED_TIME     = SYSDATE
            WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_set_verify_result(r.DETAIL_ID, 'M3', 'M3V=NO_RESOLVE;STATE=' || v_state);
           sp_mark_result(r.DETAIL_ID, C_STEP_M3, FALSE,
                          CASE v_state
                            WHEN 'NO_TIME'       THEN '原明细缺少发生时刻,无法精确定位要撤销的那一次付码发生,转人工'
@@ -2062,14 +2159,17 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
         -- ④ 记定位结果与基线,置 PROCESSING 交给 KNI
         v_base_cnt := CASE WHEN v_base IS NULL THEN 0
                            ELSE LENGTH(v_base) - LENGTH(REPLACE(v_base, ',', '')) + 1 END;
+        pr_save_verify_ext(p_detail_id   => r.DETAIL_ID,
+                           p_step_code   => 'M3',
+                           p_target_ids  => v_wft || '/' || v_item,
+                           p_target_time => v_tm,
+                           p_base_ids    => v_base,
+                           p_base_cnt    => v_base_cnt,
+                           p_base_time   => v_bsec,
+                           p_result      => NULL);
         UPDATE LEAVE_DAILY_DETAIL
-           SET M3_TARGET_IDS    = SUBSTR(v_wft || '/' || v_item, 1, 1000),
-               M3_TARGET_TIME   = v_tm,
-               M3_BASELINE_IDS  = v_base,
-               M3_BASELINE_SUM  = v_bsec,
-               M3_VERIFY_RESULT = NULL,
-               STATUS           = PKG_LEAVE_CONST.C_STATUS_PROCESSING,
-               UPDATED_TIME     = SYSDATE
+           SET STATUS       = PKG_LEAVE_CONST.C_STATUS_PROCESSING,
+               UPDATED_TIME = SYSDATE
          WHERE DETAIL_ID = r.DETAIL_ID;
 
         pr_log(r.DETAIL_ID, C_STEP_M3, PKG_LEAVE_CONST.C_STATUS_PROCESSING,
@@ -2114,12 +2214,17 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     C_VERIFY_ROUND CONSTANT NUMBER := 3;    -- 最多核对轮数(含首轮)→ 最多等 2×60=120 秒
     CURSOR c_kni_del IS
       SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE, d.KRONOS_PAYCODE,
-             d.ACT_START, d.ACT_DURATION, d.M3_TARGET_IDS, d.M3_BASELINE_IDS,
-             d.M3_BASELINE_SUM, d.M3_VERIFY_RESULT,
+             d.ACT_START, d.ACT_DURATION,
+             v.TARGET_IDS    AS M3_TARGET_IDS,
+             v.BASELINE_IDS  AS M3_BASELINE_IDS,
+             v.BASELINE_TIME AS M3_BASELINE_SUM,
+             v.VERIFY_RESULT AS M3_VERIFY_RESULT,
              o.KRONOS_PAYCODE AS ORIG_PAYCODE, o.ACT_DURATION AS ORIG_DURATION,
              o.ACT_START      AS ORIG_START
         FROM LEAVE_DAILY_DETAIL d
         LEFT JOIN LEAVE_DAILY_DETAIL o ON o.DETAIL_ID = d.REF_DETAIL_ID
+        LEFT JOIN LEAVE_TASK_VERIFY_EXT v
+          ON v.DETAIL_ID = d.DETAIL_ID AND v.STEP_CODE = 'M3'
        WHERE d.BATCH_ID = p_batch_id
          AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE
          AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
@@ -2175,9 +2280,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                               v_rows(i).ORIG_START, TRUE,
                               v_wft, v_item, v_tm, v_base, v_bsec, v_state);
                 IF v_state = 'NOT_FOUND' THEN
+                  pr_set_verify_result(v_rows(i).DETAIL_ID, 'M3',
+                                       'M3V=RESUME;当日已无该付码发生,判定前次KNI已删除成功');
                   UPDATE LEAVE_DAILY_DETAIL
-                     SET M3_VERIFY_RESULT = 'M3V=RESUME;当日已无该付码发生,判定前次KNI已删除成功',
-                         UPDATED_TIME = SYSDATE
+                     SET UPDATED_TIME = SYSDATE
                    WHERE DETAIL_ID = v_rows(i).DETAIL_ID;
                   sp_mark_result(v_rows(i).DETAIL_ID, C_STEP_M3, TRUE, NULL,
                                  'KNI-' || v_rows(i).DETAIL_ID,
@@ -2192,9 +2298,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
               ELSE
                 v_reason := '未定位到本次待撤销的付码发生(未经过 sp_delete_paycode),无法核对,转人工';
                 v_verify := 'M3V=NO_TARGET';
-                UPDATE LEAVE_DAILY_DETAIL
-                   SET M3_VERIFY_RESULT = SUBSTR(v_verify || ';' || v_reason, 1, 500)
-                 WHERE DETAIL_ID = v_rows(i).DETAIL_ID;
+                pr_set_verify_result(v_rows(i).DETAIL_ID, 'M3', v_verify || ';' || v_reason);
                 sp_mark_result(v_rows(i).DETAIL_ID, C_STEP_M3, FALSE, v_reason, NULL, v_verify);
                 v_fail_cnt := v_fail_cnt + 1;
               END IF;
@@ -2267,10 +2371,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     CURSOR c_restore IS
       SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE, d.KRONOS_PAYCODE,
              d.RETRY_COUNT,
-             NVL(d.SHIFT_BEFORE, o.SHIFT_BEFORE) AS WANT_SHIFT,
-             o.SHIFT_BEFORE AS ORIG_SHIFT_BEFORE   -- M4 绑定的"被删掉的班次"指认
+             NVL(ds.SHIFT_BEFORE, os.SHIFT_BEFORE) AS WANT_SHIFT,
+             os.SHIFT_BEFORE AS ORIG_SHIFT_BEFORE   -- M4 绑定的"被删掉的班次"指认
         FROM LEAVE_DAILY_DETAIL d
-        LEFT JOIN LEAVE_DAILY_DETAIL o ON o.DETAIL_ID = d.REF_DETAIL_ID
+        LEFT JOIN LEAVE_TASK_SHIFT_EXT ds ON ds.DETAIL_ID = d.DETAIL_ID
+        LEFT JOIN LEAVE_TASK_SHIFT_EXT os ON os.DETAIL_ID = d.REF_DETAIL_ID
        WHERE d.BATCH_ID = p_batch_id
          AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_RESTORE_SHIFT
          AND d.STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
@@ -2321,13 +2426,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
           -- ② 同人同日 SHIFT_CUT 记录的切割前快照(只接受纯数字,历史行存的是班次名)
           IF v_shift IS NULL THEN
             BEGIN
-              SELECT MAX(SHIFT_BEFORE) INTO v_shift
-                FROM LEAVE_DAILY_DETAIL
-               WHERE EMPLOYEE_NO = r.EMPLOYEE_NO
-                 AND TRUNC(LEAVE_DATE) = TRUNC(r.LEAVE_DATE)
-                 AND TASK_TYPE   = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
-                 AND SHIFT_BEFORE IS NOT NULL
-                 AND REGEXP_INSTR(SHIFT_BEFORE, '^[0-9]+$') > 0;
+              SELECT MAX(s.SHIFT_BEFORE) INTO v_shift
+                FROM LEAVE_DAILY_DETAIL d
+                JOIN LEAVE_TASK_SHIFT_EXT s ON s.DETAIL_ID = d.DETAIL_ID
+               WHERE d.EMPLOYEE_NO = r.EMPLOYEE_NO
+                 AND TRUNC(d.LEAVE_DATE) = TRUNC(r.LEAVE_DATE)
+                 AND d.TASK_TYPE   = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
+                 AND s.SHIFT_BEFORE IS NOT NULL
+                 AND REGEXP_INSTR(s.SHIFT_BEFORE, '^[0-9]+$') > 0;
             EXCEPTION
               WHEN OTHERS THEN
                 v_shift := NULL;
@@ -2349,8 +2455,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
           END IF;
 
           IF v_shift IS NOT NULL THEN
+            pr_set_shift_ext(r.DETAIL_ID, v_shift, NULL, TRUE, FALSE);
             UPDATE LEAVE_DAILY_DETAIL
-               SET SHIFT_BEFORE = v_shift, UPDATED_TIME = SYSDATE
+               SET UPDATED_TIME = SYSDATE
              WHERE DETAIL_ID = r.DETAIL_ID;
           END IF;
         END IF;
@@ -2396,9 +2503,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
 
         -- 幂等:班次已在位,不再插入
         IF INSTR(',' || v_list || ',', ',' || v_shift || ',') > 0 THEN
+          pr_save_verify_ext(p_detail_id => r.DETAIL_ID, p_step_code => 'M4', p_base_ids => v_list);
+          pr_set_shift_ext(r.DETAIL_ID, NULL, 'ID:' || v_shift || '(已在位)', FALSE, TRUE);
           UPDATE LEAVE_DAILY_DETAIL
-             SET M4_BASELINE = v_list, SHIFT_AFTER = 'ID:' || v_shift || '(已在位)',
-                 UPDATED_TIME = SYSDATE
+             SET UPDATED_TIME = SYSDATE
            WHERE DETAIL_ID = r.DETAIL_ID;
           sp_mark_result(r.DETAIL_ID, C_STEP_M4, TRUE, NULL,
                          'IDEMPOTENT_' || r.DETAIL_ID,
@@ -2414,9 +2522,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
         -- 用计划表把"本批已决定要插的班次"记下来,第 2 条起直接判幂等,不下发。
         v_key := r.EMPLOYEE_NO || '|' || TO_CHAR(r.LEAVE_DATE, 'YYYYMMDD') || '|' || v_shift;
         IF v_plan.EXISTS(v_key) THEN
+          pr_save_verify_ext(p_detail_id => r.DETAIL_ID, p_step_code => 'M4', p_base_ids => v_list);
+          pr_set_shift_ext(r.DETAIL_ID, NULL, 'ID:' || v_shift || '(已在位)', FALSE, TRUE);
           UPDATE LEAVE_DAILY_DETAIL
-             SET M4_BASELINE = v_list, SHIFT_AFTER = 'ID:' || v_shift || '(已在位)',
-                 UPDATED_TIME = SYSDATE
+             SET UPDATED_TIME = SYSDATE
            WHERE DETAIL_ID = r.DETAIL_ID;
           sp_mark_result(r.DETAIL_ID, C_STEP_M4, TRUE, NULL,
                          'IDEMPOTENT_BATCH_' || r.DETAIL_ID,
@@ -2426,9 +2535,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
         END IF;
         v_plan(v_key) := TO_CHAR(r.DETAIL_ID);
 
+        pr_save_verify_ext(p_detail_id => r.DETAIL_ID, p_step_code => 'M4', p_base_ids => v_list);
         UPDATE LEAVE_DAILY_DETAIL
-           SET M4_BASELINE = v_list,
-               STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING,
+           SET STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING,
                UPDATED_TIME = SYSDATE
          WHERE DETAIL_ID = r.DETAIL_ID;
         pr_log(r.DETAIL_ID, C_STEP_M4, PKG_LEAVE_CONST.C_STATUS_PROCESSING,
@@ -2454,9 +2563,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
   PROCEDURE sp_after_kni_restore(p_batch_id IN VARCHAR2) IS
     CURSOR c_kni_rest IS
       SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE,
-             NVL(d.SHIFT_BEFORE, o.SHIFT_BEFORE) AS WANT_SHIFT
+             NVL(ds.SHIFT_BEFORE, os.SHIFT_BEFORE) AS WANT_SHIFT
         FROM LEAVE_DAILY_DETAIL d
-        LEFT JOIN LEAVE_DAILY_DETAIL o ON o.DETAIL_ID = d.REF_DETAIL_ID
+        LEFT JOIN LEAVE_TASK_SHIFT_EXT ds ON ds.DETAIL_ID = d.DETAIL_ID
+        LEFT JOIN LEAVE_TASK_SHIFT_EXT os ON os.DETAIL_ID = d.REF_DETAIL_ID
        WHERE d.BATCH_ID = p_batch_id
          AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_RESTORE_SHIFT
          AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
@@ -2481,8 +2591,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                      v_rows(i).WANT_SHIFT, v_ok, v_reason, v_verify);
         IF v_ok THEN
           v_ok_cnt := v_ok_cnt + 1;
+          pr_set_shift_ext(v_rows(i).DETAIL_ID, NULL, 'ID:' || v_rows(i).WANT_SHIFT || '(还原)', FALSE, TRUE);
           UPDATE LEAVE_DAILY_DETAIL
-             SET SHIFT_AFTER = 'ID:' || v_rows(i).WANT_SHIFT || '(还原)', UPDATED_TIME = SYSDATE
+             SET UPDATED_TIME = SYSDATE
            WHERE DETAIL_ID = v_rows(i).DETAIL_ID;
           sp_mark_result(v_rows(i).DETAIL_ID, C_STEP_M4, TRUE, NULL,
                          'KNI-' || v_rows(i).DETAIL_ID,
@@ -2518,8 +2629,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
   -- --------------------------------------------------------------------------
   PROCEDURE sp_cut_shift(p_batch_id IN VARCHAR2) IS
     CURSOR c_cut IS
-      SELECT d.*
+      SELECT d.*, s.SHIFT_BEFORE
         FROM LEAVE_DAILY_DETAIL d
+        LEFT JOIN LEAVE_TASK_SHIFT_EXT s ON s.DETAIL_ID = d.DETAIL_ID
        WHERE d.BATCH_ID = p_batch_id
          AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
          AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
@@ -2606,9 +2718,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
         api_post_envelope(v_env, v_ok, v_resp, v_rec);
         IF v_ok THEN
           -- 需求7.5:保存处理前(SHIFT_BEFORE)与处理后(SHIFT_AFTER)班次及 API 结果
+          pr_set_shift_ext(r.DETAIL_ID, NULL, v_keep, FALSE, TRUE);
           UPDATE LEAVE_DAILY_DETAIL
-             SET SHIFT_AFTER = v_keep,
-                 UPDATED_TIME = SYSDATE
+             SET UPDATED_TIME = SYSDATE
            WHERE DETAIL_ID = r.DETAIL_ID;
           sp_mark_result(r.DETAIL_ID, C_STEP_M6, TRUE, NULL, v_rec,
                          DBMS_LOB.SUBSTR(v_resp, 1000));
@@ -2636,14 +2748,15 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
   PROCEDURE sp_after_kni_cut(p_batch_id IN VARCHAR2) IS
     v_current VARCHAR2(200);
     CURSOR c_kni_cut IS
-      SELECT DETAIL_ID, EMPLOYEE_NO, LEAVE_DATE, SHIFT_BEFORE
-        FROM LEAVE_DAILY_DETAIL
-       WHERE BATCH_ID = p_batch_id
-         AND TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
-         AND STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
-         AND EXCEPTION_FLAG = 'N'
-       ORDER BY EMPLOYEE_NO, LEAVE_DATE, ACTION_ORDER, DETAIL_ID
-       FOR UPDATE SKIP LOCKED;
+      SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE, s.SHIFT_BEFORE
+        FROM LEAVE_DAILY_DETAIL d
+        LEFT JOIN LEAVE_TASK_SHIFT_EXT s ON s.DETAIL_ID = d.DETAIL_ID
+       WHERE d.BATCH_ID = p_batch_id
+         AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
+         AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
+         AND d.EXCEPTION_FLAG = 'N'
+       ORDER BY d.EMPLOYEE_NO, d.LEAVE_DATE, d.ACTION_ORDER, d.DETAIL_ID
+       FOR UPDATE OF d.STATUS SKIP LOCKED;
     TYPE t_kni_cut_tab IS TABLE OF c_kni_cut%ROWTYPE;
     v_rows t_kni_cut_tab;
   BEGIN
@@ -2657,9 +2770,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
           v_current := pr_shift_snapshot(v_rows(i).EMPLOYEE_NO, v_rows(i).LEAVE_DATE);
 
           IF v_current IS NULL THEN
+            pr_set_shift_ext(v_rows(i).DETAIL_ID, NULL, 'DELETED:' || NVL(v_rows(i).SHIFT_BEFORE, 'SHIFT'), FALSE, TRUE);
             UPDATE LEAVE_DAILY_DETAIL
-               SET SHIFT_AFTER = 'DELETED:' || NVL(v_rows(i).SHIFT_BEFORE, 'SHIFT'),
-                   UPDATED_TIME = SYSDATE
+               SET UPDATED_TIME = SYSDATE
              WHERE DETAIL_ID = v_rows(i).DETAIL_ID;
             sp_mark_result(v_rows(i).DETAIL_ID, C_STEP_M6, TRUE, NULL,
                            'KNI-' || v_rows(i).DETAIL_ID,

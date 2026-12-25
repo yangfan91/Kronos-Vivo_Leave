@@ -245,16 +245,17 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
           BEGIN
             SELECT TO_NUMBER(TRIM(x.SHIFT_BEFORE)), x.ACT_START, x.ACT_END
               INTO p_ctx.shift_code_id, p_ctx.shift_start, p_ctx.shift_end
-              FROM (SELECT d.SHIFT_BEFORE, d.ACT_START, d.ACT_END
+              FROM (SELECT s.SHIFT_BEFORE, d.ACT_START, d.ACT_END
                       FROM LEAVE_DAILY_DETAIL d
+                      JOIN LEAVE_TASK_SHIFT_EXT s ON s.DETAIL_ID = d.DETAIL_ID
                      WHERE d.DOC_NO      = p_doc_no
                        AND d.DOC_VERSION < p_doc_version
                        AND d.EMPLOYEE_NO = p_employee_no
                        AND d.LEAVE_DATE  = TRUNC(p_leave_date)
                        AND d.TASK_TYPE   = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
                        AND d.EXCEPTION_FLAG = 'N'
-                       AND d.SHIFT_BEFORE IS NOT NULL
-                       AND REGEXP_LIKE(TRIM(d.SHIFT_BEFORE), '^[0-9]+$')
+                       AND s.SHIFT_BEFORE IS NOT NULL
+                       AND REGEXP_LIKE(TRIM(s.SHIFT_BEFORE), '^[0-9]+$')
                        AND d.ACT_START IS NOT NULL
                        AND d.ACT_END   IS NOT NULL
                      ORDER BY d.DOC_VERSION DESC, d.DETAIL_ID DESC) x
@@ -724,8 +725,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
                                 p_batch_id  IN VARCHAR2) IS
     v_found BOOLEAN := FALSE;
     CURSOR c_prev IS
-      SELECT d.*
+      SELECT d.*, s.SHIFT_AFTER AS PREV_SHIFT_AFTER
         FROM LEAVE_DAILY_DETAIL d
+        LEFT JOIN LEAVE_TASK_SHIFT_EXT s ON s.DETAIL_ID = d.DETAIL_ID
        WHERE d.DOC_NO     = p_tmp.DOC_NO
          AND d.TASK_TYPE  = PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE
          AND d.STATUS     = PKG_LEAVE_CONST.C_STATUS_SUCCESS
@@ -745,7 +747,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
            TASK_TYPE, ACTION_ORDER, KRONOS_PAYCODE,
            ORIG_START, ORIG_END, ORIG_DURATION,
            ACT_START, ACT_END, ACT_DURATION,
-           CALC_BASIS, REF_DETAIL_ID, SHIFT_BEFORE, STATUS)
+           CALC_BASIS, REF_DETAIL_ID, STATUS)
       VALUES
           (SEQ_LEAVE_DAILY_DETAIL.NEXTVAL, p_batch_id, p_tmp.DOC_NO, p_tmp.DOC_VERSION,
            d.EMPLOYEE_NO, d.LEAVE_DATE,
@@ -754,9 +756,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
            d.ACT_START, d.ACT_END, d.ACT_DURATION,
            '{"derive":"' || p_tmp.OPERATION_TYPE || '单派生取消任务","src_detail":' || d.DETAIL_ID || '}',
            d.DETAIL_ID,
-           NVL(d.SHIFT_AFTER, '原班次见原明细' || d.DETAIL_ID),
            PKG_LEAVE_CONST.C_STATUS_PENDING)
       RETURNING DETAIL_ID INTO g_last_detail_id;
+
+      INSERT INTO LEAVE_TASK_SHIFT_EXT (DETAIL_ID, SHIFT_BEFORE, CREATED_TIME, UPDATED_TIME)
+      VALUES (g_last_detail_id, NVL(d.PREV_SHIFT_AFTER, '原班次见原明细' || d.DETAIL_ID), SYSDATE, SYSDATE);
     END LOOP;
 
     IF NOT v_found THEN
