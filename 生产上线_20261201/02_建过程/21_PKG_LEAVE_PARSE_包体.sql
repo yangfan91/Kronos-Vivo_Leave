@@ -63,9 +63,25 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     COMMIT;
   EXCEPTION
     WHEN OTHERS THEN
-      ROLLBACK;
-      -- 写错误日志本身失败不得反杀主流程、触发外层整批回滚
-      DBMS_OUTPUT.PUT_LINE('pr_log_stage_error 写入失败(忽略): ' || SUBSTR(SQLERRM, 1, 200));
+      DECLARE
+        v_log_err VARCHAR2(200) := SUBSTR(SQLERRM, 1, 120);
+      BEGIN
+        ROLLBACK;
+        -- 写错误日志本身失败不得反杀主流程；将失败告警持久化到 LEAVE_BATCH.REMARK 保留可观测性
+        IF p_batch_id IS NOT NULL THEN
+          UPDATE LEAVE_BATCH
+             SET REMARK = SUBSTR(NVL(REMARK || ';', '') ||
+                                 'STG错误日志写入失败(DOC=' || SUBSTR(NVL(p_doc_no, 'NULL'), 1, 30) ||
+                                 '):' || v_log_err, 1, 500)
+           WHERE BATCH_ID = p_batch_id;
+          COMMIT;
+        END IF;
+        DBMS_OUTPUT.PUT_LINE('pr_log_stage_error 写入失败(已记入LEAVE_BATCH.REMARK): ' || v_log_err);
+      EXCEPTION
+        WHEN OTHERS THEN
+          ROLLBACK;
+          DBMS_OUTPUT.PUT_LINE('pr_log_stage_error 兜底写入REMARK亦失败: ' || SUBSTR(SQLERRM, 1, 200));
+      END;
   END pr_log_stage_error;
 
   -- --------------------------------------------------------------------------

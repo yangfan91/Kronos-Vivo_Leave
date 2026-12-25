@@ -361,10 +361,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
           IF r.STATUS <> PKG_LEAVE_CONST.C_STATUS_SUCCESS THEN
             UPDATE LEAVE_DAILY_DETAIL
                SET STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY,
+                   RETRY_COUNT = CASE WHEN STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY
+                                      THEN NVL(RETRY_COUNT, 0)
+                                      ELSE NVL(RETRY_COUNT, 0) + 1 END,
                    UPDATED_TIME = SYSDATE
              WHERE DETAIL_ID = r.DETAIL_ID;
             pr_log(r.DETAIL_ID, C_STEP_M7, PKG_LEAVE_CONST.C_STATUS_RETRY,
-                   p_batch_id, r.RETRY_COUNT,
+                   p_batch_id,
+                   CASE WHEN r.STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY
+                        THEN NVL(r.RETRY_COUNT, 0)
+                        ELSE NVL(r.RETRY_COUNT, 0) + 1 END,
                    '补偿:查询通道不可用,置待重试(需求8)', NULL, v_state);
             v_retry := v_retry + 1;
           ELSE
@@ -402,10 +408,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
           IF r.STATUS <> PKG_LEAVE_CONST.C_STATUS_SUCCESS THEN
             UPDATE LEAVE_DAILY_DETAIL
                SET STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY,
+                   RETRY_COUNT = CASE WHEN STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY
+                                      THEN NVL(RETRY_COUNT, 0)
+                                      ELSE NVL(RETRY_COUNT, 0) + 1 END,
                    UPDATED_TIME = SYSDATE
              WHERE DETAIL_ID = r.DETAIL_ID;
             pr_log(r.DETAIL_ID, C_STEP_M7, PKG_LEAVE_CONST.C_STATUS_RETRY,
-                   p_batch_id, r.RETRY_COUNT,
+                   p_batch_id,
+                   CASE WHEN r.STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY
+                        THEN NVL(r.RETRY_COUNT, 0)
+                        ELSE NVL(r.RETRY_COUNT, 0) + 1 END,
                    '补偿:Kronos 实际未符合预期,置待重试(需求8)', NULL, v_state);
             v_retry := v_retry + 1;
           ELSE
@@ -514,14 +526,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
 
     -- ------------------------------------------------------------------------
     -- ① 达上限的 RETRY → FAILED + 转人工，不再重挂（避免无限循环）
-    --    口径与 sp_mark_result 一致：v_retry = NVL(RETRY_COUNT,0)+1; >= LIMIT 则 FAILED
+    --    失败次数由各执行/核验步骤(M3/M5/M6/M7)在真实失败时累加，此处不再重复 +1
     -- ------------------------------------------------------------------------
     FOR r IN (
       SELECT d.DETAIL_ID, d.RETRY_COUNT, d.BATCH_ID
         FROM LEAVE_DAILY_DETAIL d
        WHERE d.STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY
          AND d.EXCEPTION_FLAG = 'N'
-         AND NVL(d.RETRY_COUNT, 0) + 1 >= PKG_LEAVE_CONST.C_RETRY_LIMIT
+         AND NVL(d.RETRY_COUNT, 0) >= PKG_LEAVE_CONST.C_RETRY_LIMIT
          AND (d.BATCH_ID IS NULL OR d.BATCH_ID <> p_new_batch_id)
          AND d.TASK_TYPE IN ('WRITE_PAYCODE', 'CANCEL_PAYCODE',
                              'RESTORE_SHIFT', 'SHIFT_CUT', 'DELETE_CUT_SHIFT')
@@ -530,19 +542,19 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
          SET STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
              EXCEPTION_FLAG = 'Y',
              EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
-               'RETRY跨批重挂累计' || (NVL(r.RETRY_COUNT, 0) + 1) ||
+               'RETRY累计失败' || NVL(r.RETRY_COUNT, 0) ||
                '次达上限,转人工(56号RETRY闭环)', 1, 4000),
              UPDATED_TIME = SYSDATE
        WHERE DETAIL_ID = r.DETAIL_ID;
       pr_log(r.DETAIL_ID, C_STEP_M7, PKG_LEAVE_CONST.C_STATUS_FAILED,
-             p_new_batch_id, NVL(r.RETRY_COUNT, 0) + 1,
-             'RETRY闭环:重试达上限转人工,原批次=' || NVL(r.BATCH_ID, '(空)'),
+             p_new_batch_id, NVL(r.RETRY_COUNT, 0),
+             'RETRY闭环:累计失败达上限转人工,原批次=' || NVL(r.BATCH_ID, '(空)'),
              NULL, NVL(r.BATCH_ID, '(空)'));
       v_manual := v_manual + 1;
     END LOOP;
 
     -- ------------------------------------------------------------------------
-    -- ② 未达上限的 RETRY → 重挂到新批、次数 +1、状态保持 RETRY
+    -- ② 未达上限的 RETRY → 仅重挂到新批、不重复累加 RETRY_COUNT、状态保持 RETRY
     --    ⚠ 不改成 PENDING：sp_claim 本就认 PENDING/RETRY，保持 RETRY 可使
     --      本轮未跑到该步时下轮仍能再次重挂；改 PENDING 反而使重挂条件失效。
     --    每次重挂前写 REQUEUE 日志，API_RESPONSE 存原批次 → 追溯链不断。
@@ -552,20 +564,19 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
         FROM LEAVE_DAILY_DETAIL d
        WHERE d.STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY
          AND d.EXCEPTION_FLAG = 'N'
-         AND NVL(d.RETRY_COUNT, 0) + 1 < PKG_LEAVE_CONST.C_RETRY_LIMIT
+         AND NVL(d.RETRY_COUNT, 0) < PKG_LEAVE_CONST.C_RETRY_LIMIT
          AND (d.BATCH_ID IS NULL OR d.BATCH_ID <> p_new_batch_id)
          AND d.TASK_TYPE IN ('WRITE_PAYCODE', 'CANCEL_PAYCODE',
                              'RESTORE_SHIFT', 'SHIFT_CUT', 'DELETE_CUT_SHIFT')
        ORDER BY d.DETAIL_ID
     ) LOOP
-      v_new_retry := NVL(r.RETRY_COUNT, 0) + 1;
+      v_new_retry := NVL(r.RETRY_COUNT, 0);
       pr_log(r.DETAIL_ID, C_STEP_M7, 'REQUEUE', p_new_batch_id, v_new_retry,
              'RETRY跨批重挂:原批次=' || NVL(r.BATCH_ID, '(空)') ||
              ' → 新批次=' || p_new_batch_id || ',交本轮各Step重新领取',
              NULL, NVL(r.BATCH_ID, '(空)'));
       UPDATE LEAVE_DAILY_DETAIL
          SET BATCH_ID = p_new_batch_id,
-             RETRY_COUNT = v_new_retry,
              UPDATED_TIME = SYSDATE
        WHERE DETAIL_ID = r.DETAIL_ID;
       v_cnt := v_cnt + 1;
