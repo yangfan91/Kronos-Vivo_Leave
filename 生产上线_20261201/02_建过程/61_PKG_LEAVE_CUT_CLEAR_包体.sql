@@ -11,7 +11,7 @@
 --   S09D 收口 → 当天有效排班=0 才放行 S10 插回原班；否则转人工、S10 自然 0 行
 -- 口径说明：
 --   * TASK_TYPE 用字面量 'DELETE_CUT_SHIFT'，不改 PKG_LEAVE_CONST，避免重编风暴
---   * 本地视图查不到员工 / 查询失败 → NOT_VERIFIABLE 按「已下发」放行（与 M7 同口径）
+--   * 本地视图查不到员工 / 查询失败 → FAILED/RETRY，禁止按「已下发」放行
 --   * EXCEPTION_FLAG='Y' 是让 S10 的 L2 Source 自然过滤掉的有效闸门
 -- ============================================================================
 CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
@@ -261,16 +261,25 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
       DECLARE
         v_empid NUMBER;
         v_cnt   NUMBER;
+        v_err_msg VARCHAR2(4000);
       BEGIN
         v_empid := f_emp_id(r.EMPLOYEE_NO);
 
         IF v_empid IS NULL THEN
-          -- 本地无此人 → 与 M7 同口径：保守按「已下发」收口，不阻断还原
+          -- 无法查询员工排班时必须阻断 M4，不能把未核验的清空当作成功。
           UPDATE LEAVE_DAILY_DETAIL
-             SET STATUS = 'SUCCESS', UPDATED_TIME = SYSDATE
+             SET STATUS = 'FAILED', EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = 'S09D无法解析员工ID，排班清空结果不可核验，阻断S10插班',
+                 UPDATED_TIME = SYSDATE
            WHERE DETAIL_ID = r.DETAIL_ID;
-          pr_log2(r.DETAIL_ID, 'SUCCESS', p_batch_id,
-                  'NOT_VERIFIABLE:本地无员工ID,按已下发收口', 'NOT_VERIFIABLE');
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = 'FAILED', EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = 'S09D员工ID缺失，未确认当天排班已清空，需人工核对后还原',
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.REF_DETAIL_ID
+             AND TASK_TYPE = 'RESTORE_SHIFT';
+          pr_log2(r.DETAIL_ID, 'FAILED', p_batch_id,
+                  'NOT_VERIFIABLE:员工ID缺失，阻断S10插班', 'NOT_VERIFIABLE');
           v_nv := v_nv + 1;
 
         ELSE
@@ -326,9 +335,22 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_cut_clear IS
       EXCEPTION
         WHEN OTHERS THEN
           v_err := v_err + 1;
+          v_err_msg := SUBSTR(SQLERRM, 1, 4000);
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = 'FAILED', EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   'S09D收口异常:' || v_err_msg, 1, 4000),
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = 'FAILED', EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = 'S09D收口异常，阻断S10插班，需人工核对',
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.REF_DETAIL_ID
+             AND TASK_TYPE = 'RESTORE_SHIFT';
           BEGIN
             pr_log2(r.DETAIL_ID, 'FAILED', p_batch_id,
-                    '收口异常:' || SUBSTR(SQLERRM, 1, 300), 'AFTER-ERR');
+                    '收口异常:' || SUBSTR(v_err_msg, 1, 300), 'AFTER-ERR');
           EXCEPTION WHEN OTHERS THEN NULL;
           END;
       END;

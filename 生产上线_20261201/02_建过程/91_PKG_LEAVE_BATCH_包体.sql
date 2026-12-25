@@ -38,10 +38,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
   -- 61号/P1-8:批次收口可观测性汇总(只读统计,纯加法,不改任何状态/不放行闸门)
   -- 背景:需求原文"相关任务全成功后单据才标记完成"——单据层 refresh_doc_status
   --   已达标(TOTAL_CNT=SUCCESS_CNT→COMPLETED);55号P1-8把"完成"延伸到批次层,
-  --   但硬加闸门会:①残留明细卡RUNNING→f_new_batch串行门返回NULL→整链停摆;
-  --   ②废掉56号RETRY跨批重挂闭环(旧批DONE是新批建批前提)。故本补丁只做可观测性:
-  --   批次照常DONE,把本批未成功明细固化到 LEAVE_BATCH.REMARK + f_run 返回值(KNI日志),
-  --   让"静默成功"变成"一眼可见"。
+  --   S21 现在拒绝收口未完成或异常明细，失败批次由 S02 重挂 RETRY 或人工处理。
+  --   汇总只在全批成功后写入 REMARK 和 KNI 返回值。
   -- ⚠ 不写 LEAVE_PROCESS_LOG:DETAIL_ID 是 FK(必挂真实明细),写批级汇总会污染
   --   V_LEAVE_TRACE 的"每明细最新一条日志",掩盖真实最后处理步骤。
   -- --------------------------------------------------------------------------
@@ -57,7 +55,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
     SELECT COUNT(*),
            NVL(SUM(CASE WHEN STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS THEN 1 ELSE 0 END), 0),
            NVL(SUM(CASE WHEN STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED  THEN 1 ELSE 0 END), 0),
-           NVL(SUM(CASE WHEN STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
+            NVL(SUM(CASE WHEN STATUS IN (PKG_LEAVE_CONST.C_STATUS_PENDING,
+                                         PKG_LEAVE_CONST.C_STATUS_PROCESSING,
                                         PKG_LEAVE_CONST.C_STATUS_RETRY,
                                         'WAIT_RECALC') THEN 1 ELSE 0 END), 0),
            NVL(SUM(CASE WHEN NVL(EXCEPTION_FLAG, 'N') = 'Y' THEN 1 ELSE 0 END), 0)
@@ -79,11 +78,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
            ' 单' || v_doc || ' 明细' || v_total ||
            ' 成功' || v_ok || ' 失败' || v_fail ||
            ' 待处理/重试' || v_open || ' 异常' || v_exc ||
-           ' (批次照常DONE,不影响下轮)';
+           ' (S21仅允许全成功后DONE)';
   EXCEPTION
     WHEN OTHERS THEN
-      -- 汇总失败绝不能阻断收口
-      RETURN 'P1-8收口[汇总异常,不影响DONE]:' || SUBSTR(SQLERRM, 1, 120);
+      RAISE;
   END f_close_summary;
 
   -- --------------------------------------------------------------------------
@@ -120,20 +118,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
     e_dup     EXCEPTION;
     PRAGMA EXCEPTION_INIT(e_dup, -1);   -- ORA-00001 唯一约束冲突
   BEGIN
-    -- ①a 2026-12-22 运维自愈: 超过 2 小时未收口的僵死 RUNNING 批次自动标记 FAILED 释放,
-    --     防止 WIM 异常中断未走到 S21 导致后续所有定时轮次永久 SKIP:running-exists。
-    UPDATE LEAVE_BATCH
-       SET BATCH_STATUS = 'FAILED',
-           FINISH_TIME  = SYSDATE,
-           REMARK       = SUBSTR(NVL(REMARK || ';', '') ||
-                                 '超过2小时未收口,新批次建批时自动超时释放(防永久卡死)', 1, 500)
-     WHERE BATCH_STATUS = 'RUNNING'
-       AND CREATED_TIME < SYSDATE - 2 / 24;
-    IF SQL%ROWCOUNT > 0 THEN
-      COMMIT;
-    END IF;
-
-    -- ①b 串行门:仍有活跃 RUNNING 批次 → 本轮跳过
+    -- ① 串行门: RUNNING 批次只允许经人工确认无活动后释放。
+    --     不按 CREATED_TIME 自动失败，避免旧流程仍在执行时启动第二批。
     --    理由:两轮重叠时,新一轮会插进来,导致上一轮的 f_curr_batch 取到空批次,
     --          上一轮永远跑不完;而 KNI 每轮仍显示成功。
     SELECT COUNT(*) INTO v_running
@@ -272,6 +258,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
         WHEN OTHERS THEN
           v_ret := v_ret || ':RECALC-WAIT-ERR:' || SUBSTR(SQLERRM, 1, 80);
       END;
+      IF INSTR(UPPER(v_ret), 'ERR:') > 0 THEN
+        RAISE_APPLICATION_ERROR(-20152, 'S02 初始化失败:' || v_ret);
+      END IF;
       COMMIT;
       RETURN 'OK:S02:BATCH=' || v_new || ':' || v_ret;
     END IF;
@@ -350,9 +339,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
       WHEN 'S20' THEN
         pkg_leave_compensate.sp_compensate(v_batch);
       WHEN 'S21' THEN
+        SELECT COUNT(*) INTO v_cnt
+          FROM LEAVE_DAILY_DETAIL
+         WHERE BATCH_ID = v_batch
+           AND (NVL(STATUS, '?') <> PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                OR NVL(EXCEPTION_FLAG, 'N') = 'Y');
+        IF v_cnt > 0 THEN
+          RAISE_APPLICATION_ERROR(-20154,
+            'S21拒绝收口:本批仍有 ' || v_cnt || ' 条未成功或异常明细');
+        END IF;
         pkg_leave_compensate.sp_close_batch(v_batch);
-        -- 61号/P1-8 可观测性补丁:批次照常DONE(状态机/56号闭环零改动),
-        --   仅把本批未完成明细汇总固化到 REMARK + f_run 返回值,消除静默成功。
         v_ret := f_close_summary(v_batch);
         sp_finish_batch(v_batch, 'DONE', SUBSTR(v_ret, 1, 500));
         COMMIT;
@@ -362,6 +358,15 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_batch IS
         COMMIT;
         RETURN 'SKIP:unknown-step:' || v_step;
     END CASE;
+
+    -- 下游步骤有些以统计字符串报告异常。出现错误标记时必须让 Connect
+    -- 将该步标红，避免状态仍被推进到下一阶段。
+    IF v_ret IS NOT NULL AND
+       (INSTR(UPPER(v_ret), 'ERR:') > 0 OR
+        REGEXP_LIKE(UPPER(v_ret), '(ERR|NG)=[1-9]')) THEN
+      RAISE_APPLICATION_ERROR(-20153,
+        '步骤 ' || v_step || ' 返回失败:' || SUBSTR(v_ret, 1, 300));
+    END IF;
 
     sp_set_stage(v_batch, v_step, NULL);
     COMMIT;

@@ -13,7 +13,7 @@
 | IF1 | `VIVO_Leave_IF1_Sync` | 6（含 C03 同步） | 配置装载 + BPM 拉数 + 建批 + 标准化落地 | `STAGE_CODE='S03'` |
 | IF2 | `VIVO_Leave_IF2_Parse` | 2 | 增量抽取 + 按天拆分算时段/付码 | `S05` |
 | IF3 | `VIVO_Leave_IF3_CancelWrite` | 10 | 全删路由 + M3 删付码 + 清空 + M4 插回原班 | `S11` |
-| IF4 | `VIVO_Leave_IF4_Write` | 2 启用（+S13 禁用） | M5 领取采基线 + 写付码 + 核对派生 | `S15` |
+| IF4 | `VIVO_Leave_IF4_Write` | 4 步（3 启用，S13 禁用） | M5 领取采基线 + 写付码 + 核对派生 | `S15` |
 | IF5 | `VIVO_Leave_IF5_Shift` | 4 | 领 M6 + 算参数 + 删/隐藏班次 + 核对 | `S19` |
 | IF6 | `VIVO_Leave_IF6_Compensate` | 2 | M7 补偿核对 + 批次收口 | `BATCH_STATUS='DONE'` |
 
@@ -30,7 +30,7 @@
 |---|---|---|---|
 | 1 | `VIVO_Leave_C01_LeaveTypeMap` | Connect | 见 03-02 §3.1 |
 | 2 | `VIVO_Leave_C02_PaycodeCfg` | Connect | 见 03-02 §3.2 |
-| 3 | `VIVO_Leave_C03_CfgSync` | DB | `SELECT pkg_leave_cfg_sync.f_sync_from_tbl('N') AS R FROM DUAL`（已加入 IF1；C01/C02 `:load` 均 Disabled） |
+| 3 | `VIVO_Leave_C03_CfgSync` | DB | `SELECT pkg_leave_cfg_sync.f_sync_from_tbl('Y') AS R FROM DUAL`（按当前 TBL 对齐，停用 TBL 缺失的旧键；C01/C02 `:load` 均 Disabled） |
 | 4 | `VIVO_Leave_S01_LoadBPMToSTG` | Connect | 从 BPM 库拉数（**前置要求：WFC 必须预建同名 SQL 数据源 `BPM DB PRO`**）；会先 truncate `BPM_LEAVE_STG`。手工导入场景可 Disabled |
 | 5 | `VIVO_Leave_S02_CreateBatch` | DB | `SELECT pkg_leave_batch.f_run('S02') AS R FROM DUAL` |
 | 6 | `VIVO_Leave_S03_StageToRaw` | DB | `SELECT pkg_leave_batch.f_run('S03') AS R FROM DUAL` |
@@ -63,7 +63,7 @@
 |---|---|---|---|
 | 1 | `VIVO_Leave_S12_ClaimM5` | DB | `f_run('S12')` 🔴 必跑（采基线 + 写前校验） |
 | — | `VIVO_Leave_S13_Disabled_DirectWrite` | DB | ⛔ **不建 / 恒 Disabled**；启用会把 PROCESSING 打 RETRY → M5 空发 |
-| 2 | `VIVO_Leave_S14_M5_WritePayCode` | XML | Source 见 `51` [5/8]（7 列） |
+| 2 | `VIVO_Leave_S14_M5_WritePayCode` | XML | Source 见 `51` [5/8]（7 列，`:LeaveHours` 第 6 列，`:CommentText` 第 7 列） |
 | 3 | `VIVO_Leave_S15_AfterWrite` | DB | `f_run('S15')` |
 
 ### IF5 `VIVO_Leave_IF5_Shift`
@@ -103,7 +103,7 @@
 | 变量 | 正确值 | 配错的后果 |
 |---|---|---|
 | `:ShiftDate` | Format = `yyyy-MM-dd` | M3 删除定位/写卡日期错 |
-| `:LeaveHours` | Field = 第 7 列，且启用 `AmountInTime` 节点 | 服务端 `WFP-00987 AMOUNTINTIME required` 拒收 |
+| `:LeaveHours` | S14 = 第 6 列；S07 = 第 7 列；均启用 `AmountInTime` 节点 | 服务端 `WFP-00987 AMOUNTINTIME required` 拒收 |
 | `:StatusUpdate` / `:LogInsert` | **Disabled** | 多余回写，干扰状态 |
 | `:stop` / `stop1` | 删除或 Disabled | 每步白等 1 分钟 |
 
@@ -117,7 +117,7 @@
 1. 现有 `VIVO_BPMLeaveSync`（24 步）→ 改名 `VIVO_Leave_OLD_FullChain`，设 **Disabled / 不挂调度**，**不要删**。
 2. 理由：新老 Process 引用同一批 RUNNING 批。并存会出现两处 S02 抢建批、两处 S21 抢收口 → 串批。
 3. **⚠ 若现网老接口为请假+出差合跑的 `VIVO_BPMLeaveTravelImport`（50 步）**：切流前先确认出差同步是否仍在该 Process 中——若是，**仅禁用请假相关 Step**，不要把整条 Process 直接 Disabled 以免误断出差同步。
-4. **S01 初始水位对齐**：新库首轮运行前，务必把 `VIVO_Leave_S01_LoadBPMToSTG` 的 `SyncCreateDate` 条件改为 `GREATEST(trunc(sysdate - 5), to_date('<老接口末次运行开始时间-1分钟>', 'yyyy/mm/dd hh24:mi:ss'))`（**取开始时间，不取结束时间**，详见总纲阶段 6.5）。
+4. **S01 首轮前检查**：当前 Link 依赖 BPM 的 `syncbpmflag=0` 作为待同步水位，已移除滚动 5 天条件。确认旧接口成功后会回写该标记；若不回写，先按总纲阶段 6.5 配置明确切流时间再启用。
 5. 回滚时反向操作即可（新 6 个 Disabled，老的恢复 Enabled）。
 
 ---
@@ -136,7 +136,7 @@
 
 ### 7.1 结构核对（界面）
 
-- [ ] 6 个 Process 的 Step 数：IF1=5（或 6）/ IF2=2 / IF3=10 / IF4=2 启用 / IF5=4 / IF6=2。
+- [ ] 6 个 Process 的 Step 数：IF1=6 / IF2=2 / IF3=10 / IF4=4（3 启用、S13 禁用）/ IF5=4 / IF6=2。
 - [ ] IF3 顺序为 `S06X → S06 → S07 → S08 → S09 → S09B → S09C → S09D → S10 → S11`，10 步全 Enabled。
 - [ ] 全局只有一个 S02（IF1）、一个 S21（IF6）。
 - [ ] S13 不在任何 Process 里，或恒 Disabled。

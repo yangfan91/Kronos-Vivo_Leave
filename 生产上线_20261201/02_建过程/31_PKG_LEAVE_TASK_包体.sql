@@ -173,7 +173,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
     -- 2026-11-04 实测:SHIFTCODE.SHORTNM 是 NVARCHAR2,在 AL32UTF8 库上无论
     -- INTO VARCHAR2 还是 INTO NVARCHAR2 都会读出乱码,N'…' 字面量传进来也已损坏,
     -- 因此班次名称不能参与任何判定或持久化;统一用 SHIFTCODEID。
-    v_sql := 'SELECT TO_CHAR(MAX(sa.shiftcodeid)) ' ||
+    v_sql := 'SELECT CASE ' ||
+             '       WHEN COUNT(DISTINCT sa.shiftcodeid) > 1 THEN ''ERR:MULTIPLE_SHIFTS'' ' ||
+             '       WHEN COUNT(DISTINCT sa.shiftcodeid) = 1 THEN TO_CHAR(MIN(sa.shiftcodeid)) ' ||
+             '       ELSE NULL END ' ||
              '  FROM shiftassignmnt sa ' ||
              ' WHERE sa.employeeid = (SELECT personid FROM vp_employeev42 ' ||
              '                         WHERE personnum = :1) ' ||
@@ -1072,7 +1075,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                   FROM vp_totals t
                  WHERE t.PERSONNUM = r.EMPLOYEE_NO
                    AND t.WFCTOTALID IS NOT NULL
-                   AND t.APPLYDATE = TRUNC(r.LEAVE_DATE)
+                   AND t.APPLYDATE >= TRUNC(r.LEAVE_DATE)
+                   AND t.APPLYDATE < TRUNC(r.LEAVE_DATE) + 1
                    AND t.PAYCODENAME = v_vpay
                  GROUP BY t.WFCTOTALID) g;
         -- 2026-12-22 修复: 同人同日同假别多段(如上午4h+下午4h)第二段领取时，
@@ -1209,7 +1213,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
              PKG_LEAVE_CONST.C_STATUS_PENDING)
         RETURNING DETAIL_ID INTO v_new_detail_id;
 
-        IF v_shift_snapshot IS NOT NULL THEN
+        IF v_shift_snapshot LIKE 'ERR:%' THEN
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = '写入付码成功但原班次快照不唯一，禁止自动切割',
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = v_new_detail_id;
+          pr_log(v_new_detail_id, C_STEP_M6, PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 v_d.BATCH_ID, 0, '原班次快照不唯一', NULL, v_shift_snapshot);
+        ELSIF v_shift_snapshot IS NOT NULL THEN
           pr_set_shift_ext(v_new_detail_id, v_shift_snapshot, NULL, TRUE, FALSE);
         END IF;
       END IF;
@@ -1260,6 +1273,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
             v_shift_snapshot := pr_shift_snapshot(v_d.EMPLOYEE_NO, v_d.LEAVE_DATE);
             IF v_shift_snapshot IS NOT NULL AND REGEXP_INSTR(v_shift_snapshot, '^[0-9]+$') > 0 THEN
               v_shift_src := '当前有效班次';
+            ELSIF v_shift_snapshot LIKE 'ERR:%' THEN
+              v_shift_src := '当前有效班次查询不唯一';
             ELSE
               v_shift_snapshot := NULL;
             END IF;
@@ -1348,7 +1363,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                  '{"derive":"CANCEL_PAYCODE成功派生班次还原任务(需求5)","src_detail":' || v_d.DETAIL_ID || '}',
                  PKG_LEAVE_CONST.C_STATUS_PENDING)
             RETURNING DETAIL_ID INTO v_new_detail_id;
-            IF v_shift_snapshot IS NOT NULL THEN
+            IF v_shift_snapshot LIKE 'ERR:%' THEN
+              UPDATE LEAVE_DAILY_DETAIL
+                 SET STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                     EXCEPTION_FLAG = 'Y',
+                     EXCEPTION_REASON = '取消付码成功但原班次快照不唯一，禁止自动还原',
+                     UPDATED_TIME = SYSDATE
+               WHERE DETAIL_ID = v_new_detail_id;
+              pr_log(v_new_detail_id, C_STEP_M4, PKG_LEAVE_CONST.C_STATUS_FAILED,
+                     v_d.BATCH_ID, 0, '原班次快照不唯一', NULL, v_shift_snapshot);
+            ELSIF v_shift_snapshot IS NOT NULL THEN
               pr_set_shift_ext(v_new_detail_id, v_shift_snapshot, NULL, TRUE, FALSE);
             END IF;
           END IF;
@@ -1922,7 +1946,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
                   FROM vp_totals t
                  WHERE t.PERSONNUM = r.EMPLOYEE_NO
                    AND t.WFCTOTALID IS NOT NULL
-                   AND t.APPLYDATE = TRUNC(r.LEAVE_DATE)
+                    AND t.APPLYDATE >= TRUNC(r.LEAVE_DATE)
+                    AND t.APPLYDATE < TRUNC(r.LEAVE_DATE) + 1
                    AND t.PAYCODENAME = v_vpay
                  GROUP BY t.WFCTOTALID) g;
         IF v_dup > 0 AND v_dup_sec + 60 >= ROUND(NVL(r.ACT_DURATION, 0) * 3600) THEN
@@ -1949,7 +1974,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
 
         -- ④ 需求6.3:组装 SchedulePayCodeEdit 报文
         v_display_time := TO_CHAR(r.ACT_START, 'HH24:MI');
-        v_amount := TRIM(TO_CHAR(NVL(r.ACT_DURATION, 0), '9990.99'));
+        v_amount := TO_CHAR(NVL(r.ACT_DURATION, 0), 'FM9999999990D00',
+                            'NLS_NUMERIC_CHARACTERS=''.,''');
         v_env := pr_build_paycode_xml(r.EMPLOYEE_NO, r.KRONOS_PAYCODE,
                                       r.LEAVE_DATE, v_display_time, v_amount);
         -- ⑤ 调用集成点
@@ -2769,7 +2795,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_task IS
         BEGIN
           v_current := pr_shift_snapshot(v_rows(i).EMPLOYEE_NO, v_rows(i).LEAVE_DATE);
 
-          IF v_current IS NULL THEN
+          IF v_current LIKE 'ERR:%' THEN
+            UPDATE LEAVE_DAILY_DETAIL
+               SET STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                   EXCEPTION_FLAG = 'Y',
+                   EXCEPTION_REASON = 'M6写后排班结果不唯一，转人工核验',
+                   UPDATED_TIME = SYSDATE
+             WHERE DETAIL_ID = v_rows(i).DETAIL_ID;
+            pr_log(v_rows(i).DETAIL_ID, C_STEP_M6, PKG_LEAVE_CONST.C_STATUS_FAILED,
+                   p_batch_id, 0, 'M6写后排班结果不唯一', NULL, v_current);
+          ELSIF v_current IS NULL THEN
             pr_set_shift_ext(v_rows(i).DETAIL_ID, NULL, 'DELETED:' || NVL(v_rows(i).SHIFT_BEFORE, 'SHIFT'), FALSE, TRUE);
             UPDATE LEAVE_DAILY_DETAIL
                SET UPDATED_TIME = SYSDATE

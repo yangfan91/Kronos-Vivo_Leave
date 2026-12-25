@@ -33,7 +33,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     v_ret VARCHAR2(200);
   BEGIN
     EXECUTE IMMEDIATE
-      'SELECT TO_CHAR(MAX(sa.shiftcodeid)) FROM shiftassignmnt sa ' ||
+      'SELECT CASE ' ||
+      '       WHEN COUNT(DISTINCT sa.shiftcodeid) > 1 THEN ''ERR:MULTIPLE_SHIFTS'' ' ||
+      '       WHEN COUNT(DISTINCT sa.shiftcodeid) = 1 THEN TO_CHAR(MIN(sa.shiftcodeid)) ' ||
+      '       ELSE NULL END FROM shiftassignmnt sa ' ||
       ' WHERE sa.employeeid = (SELECT personid FROM vp_employeev42 WHERE personnum = :1) ' ||
       '   AND TRUNC(sa.shiftstartdate) = TRUNC(:2) ' ||
       '   AND sa.deletedsw = 0 AND sa.shifttypeid = 1'
@@ -498,7 +501,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
           END IF;
         END IF;
 
-        v_after := 'HIDE:' || v_start || ':' || TRIM(TO_CHAR(v_hours, '990.99'));
+        v_after := 'HIDE:' || v_start || ':' ||
+                   TRIM(TO_CHAR(v_hours, 'FM9990D00',
+                                'NLS_NUMERIC_CHARACTERS=''.,'''));
         v_basis := 'M6V2;班次=' || TRIM(r.SHIFT_BEFORE) ||
                    ' 区间=' || TO_CHAR(v_lo, 'HH24:MI') || '-' || TO_CHAR(v_hi, 'HH24:MI') ||
                    ' 请假=' || TO_CHAR(v_as(1), 'HH24:MI') || '-' || TO_CHAR(v_ae(1), 'HH24:MI');
@@ -600,8 +605,23 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     FOR i IN 1 .. v_rows.COUNT LOOP
       DECLARE
         r c_ck%ROWTYPE := v_rows(i);
+        v_err_msg VARCHAR2(4000);
       BEGIN
         v_cur := f_cur_shift(r.EMPLOYEE_NO, r.LEAVE_DATE);
+
+        IF v_cur LIKE 'ERR:%' THEN
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY,
+                 RETRY_COUNT = NVL(RETRY_COUNT, 0) + 1,
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   'S19排班查询失败，未确认切割结果:' || v_cur, 1, 4000),
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_RETRY, p_batch_id,
+                  r.RETRY_COUNT, 'S19排班查询失败，转重试', v_cur);
+          v_ng := v_ng + 1;
+          CONTINUE;
+        END IF;
 
         IF r.SHIFT_AFTER IS NULL OR TRIM(r.SHIFT_AFTER) = '' THEN
           v_null_af := v_null_af + 1;
@@ -618,16 +638,19 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         END IF;
 
         IF TRIM(r.SHIFT_AFTER) LIKE 'HIDE:%' THEN
-          -- 隐藏段模式：班次本身不变（不删不缩），Kronos 侧只多了 pay code edit。
-          -- 本地没有可靠的装好判据（要查 pay code 表，字段口径未定），
-          -- 这里按"KNI 已走到本步且明细仍 PROCESSING"视为已下发，实质核对交 M7 补偿。
+          -- 隐藏段只增加付码记录，当前库内没有能证明 Kronos 已写入的回读字段。
+          -- 保持失败并转人工，禁止把 KNI 已执行等同于远端成功，也避免盲目重发。
           v_hide := v_hide + 1;
           UPDATE LEAVE_DAILY_DETAIL
-             SET STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
+             SET STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   'HIDE写后缺少Kronos事实回读，禁止自动标成功或重发', 1, 4000),
                  UPDATED_TIME = SYSDATE
            WHERE DETAIL_ID = r.DETAIL_ID;
-          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
-                  '隐藏段已下发(KNI步骤已执行),实质核对交M7', r.SHIFT_AFTER);
+          pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, r.RETRY_COUNT,
+                  'HIDE未核验，转人工；确认Kronos写入前禁止自动重发', r.SHIFT_AFTER);
+          v_ng := v_ng + 1;
           CONTINUE;
         END IF;
 
@@ -660,16 +683,20 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
       EXCEPTION
         WHEN OTHERS THEN
           v_ng := v_ng + 1;
+          v_err_msg := SUBSTR(SQLERRM, 1, 4000);
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   'M6写后核验异常:' || v_err_msg, 1, 4000),
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
           pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id,
-                  0, '写后核验异常', SQLERRM);
+                  r.RETRY_COUNT, '写后核验异常，已标记失败并转人工', v_err_msg);
       END;
     END LOOP;
 
-    BEGIN
-      pkg_leave_parse.refresh_doc_status(p_batch_id);
-    EXCEPTION
-      WHEN OTHERS THEN NULL;
-    END;
+    pkg_leave_parse.refresh_doc_status(p_batch_id);
 
     COMMIT;
     RETURN 'M6V2-AFTER:ok=' || v_ok || ' hide=' || v_hide || ' ng=' || v_ng ||
@@ -724,6 +751,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         v_e  DATE;
         v_ex NUMBER;
         v_new_id NUMBER;
+        v_err_msg VARCHAR2(4000);
       BEGIN
         -- 当天剩余有效请假：SUCCESS 的写入明细，且不在本批"已取消"之列
         SELECT COUNT(*), MIN(d.ACT_START), MAX(d.ACT_END)
@@ -795,15 +823,27 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
       EXCEPTION
         WHEN OTHERS THEN
           v_bad := v_bad + 1;
+          v_err_msg := SUBSTR(SQLERRM, 1, 4000);
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
+                 EXCEPTION_FLAG = 'Y',
+                 EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
+                   '重算切割明细生成失败:' || v_err_msg, 1, 4000),
+                 UPDATED_TIME = SYSDATE
+           WHERE DETAIL_ID = r.DETAIL_ID;
           BEGIN
-            pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, 0,
-                    '重算切割明细生成失败(不影响已完成的整班还原)', SUBSTR(SQLERRM, 1, 300));
+            pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_FAILED, p_batch_id, 0,
+                    '重算切割明细生成失败，保留整班还原结果并阻断批次收口',
+                    SUBSTR(v_err_msg, 1, 300));
           EXCEPTION WHEN OTHERS THEN NULL;
           END;
       END;
     END LOOP;
 
     COMMIT;
+    IF v_bad > 0 THEN
+      RETURN 'M6V2-RECALC:ERR:generated=' || v_gen || ' failed=' || v_bad;
+    END IF;
     RETURN 'M6V2-RECALC:gen=' || v_gen || ' fullrestore=' || v_none ||
            ' exists=' || v_has || ' err=' || v_bad;
   EXCEPTION

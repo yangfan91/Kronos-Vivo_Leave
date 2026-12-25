@@ -40,7 +40,7 @@ CREATE SEQUENCE SEQ_LEAVE_RAW_RECORD START WITH 1 INCREMENT BY 1;
 
 -- ----------------------------------------------------------------------------
 -- 2.2 抽取临时表:记录本次抽取数据,与原始记录表比较、增量获取(需求2.1)
---     每次解析前由 pkg_leave_parse.sp_extract 重建(TRUNCATE + INSERT)
+--     由 pkg_leave_parse.sp_extract 按批次锁定后重建，不跨批次清表
 -- ----------------------------------------------------------------------------
 CREATE TABLE LEAVE_EXTRACT_TMP (
     TMP_ID          NUMBER(12)     NOT NULL,
@@ -58,7 +58,8 @@ CREATE TABLE LEAVE_EXTRACT_TMP (
     LEAVE_END_SLOT   VARCHAR2(2),
     APPROVE_TIME    DATE,
     BATCH_ID        VARCHAR2(64)   NOT NULL,              -- 本次解析批次号
-    CONSTRAINT PK_LEAVE_EXTRACT_TMP PRIMARY KEY (TMP_ID)
+    CONSTRAINT PK_LEAVE_EXTRACT_TMP PRIMARY KEY (TMP_ID),
+    CONSTRAINT UK_LEAVE_EXTRACT_BATCH_RAW UNIQUE (BATCH_ID, RAW_ID)
 );
 CREATE INDEX IDX_EXTRACT_TMP_EMP ON LEAVE_EXTRACT_TMP (EMPLOYEE_NO, APPLY_START);
 COMMENT ON TABLE LEAVE_EXTRACT_TMP IS '抽取临时表:本次待解析数据(原始记录中尚未生成任务的增量,需求2.1)';

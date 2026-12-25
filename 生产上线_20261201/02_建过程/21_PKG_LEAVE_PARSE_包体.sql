@@ -44,6 +44,27 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     COMMIT;
   END pr_log;
 
+  PROCEDURE pr_log_stage_error(p_batch_id IN VARCHAR2,
+                               p_rowid    IN ROWID,
+                               p_doc_no   IN VARCHAR2,
+                               p_emp_no   IN VARCHAR2,
+                               p_leave_type IN VARCHAR2,
+                               p_error    IN VARCHAR2) IS
+    PRAGMA AUTONOMOUS_TRANSACTION;
+  BEGIN
+    INSERT INTO LEAVE_STAGE_ERROR_LOG
+        (ERROR_ID, BATCH_ID, STG_ROWID, BPM_DOC_NO, EMPLOYEE_NO,
+         LEAVE_TYPE_BPM, ERROR_MESSAGE)
+    VALUES
+        (SEQ_LEAVE_STAGE_ERROR_LOG.NEXTVAL, p_batch_id, ROWIDTOCHAR(p_rowid),
+         p_doc_no, p_emp_no, p_leave_type, SUBSTR(p_error, 1, 4000));
+    COMMIT;
+  EXCEPTION
+    WHEN OTHERS THEN
+      ROLLBACK;
+      RAISE;
+  END pr_log_stage_error;
+
   -- --------------------------------------------------------------------------
   -- 逐日付码派生(71号三分支:查付码配置表 BPM_PAYCODE_CFG)
   -- (函数说明见下方 71号 注释)
@@ -504,8 +525,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         END IF;
         v_paycode_day := pr_paycode_by_dtype(p_paycode, v_dtype);
         v_basis := SUBSTR(v_basis, 1, LENGTH(v_basis) - 1) ||
-                   ',"slot_hours":' || TO_CHAR(v_hours) ||
-                   ',"act_hours":' || TO_CHAR(v_day_hours) ||
+                   ',"slot_hours":' || TO_CHAR(v_hours, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''') ||
+                   ',"act_hours":' || TO_CHAR(v_day_hours, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''') ||
                    ',"payrule":"' || REPLACE(NVL(p_payrule, ''), '"', ' ') ||
                    '","date_type":"' || v_dtype ||
                    '","schedule_src":"SHIFTASSIGNMNT+SHIFTSEGMENT+WORKRULEIDS+WORKRULE+WORKRULEDEDUCTMM+DEDUCTRULE[F]' ||
@@ -638,7 +659,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
 
       v_basis := '{"derive":"TIME_SPAN",' ||
                  '"start":"' || v_start_txt ||
-                 '","hours":' || TO_CHAR(v_hours) ||
+                 '","hours":' || TO_CHAR(v_hours, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''') ||
                  ',"day_role":"FULL",' ||
                  '"date_type":"' || v_dtype ||
                  '","schedule_src":"CONFIG_ONLY[no shift check]",' ||
@@ -783,7 +804,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     v_paycode_day VARCHAR2(100);
     v_max_hours   BPM_PAYCODE_CFG.MAX_HOURS%TYPE;
     -- 68号:配置表精简——删除 SPECIAL_RULE_ID / DURATION_UNIT / SKIP_UNSCHEDULED 三列
-    --   · 单位改取单据自带 p_tmp.DURATION_UNIT(配置兜底列已删,BPM 源固定 HOUR)
+    --   · 单位改取暂存行 p_tmp.DURATION_UNIT，空值才按 HOUR 兜底，并校验 HOUR/DAY
     --   · 未排班日不再"跳过/转人工"二选一,统一按 DEFAULT_START 兜底生成时段
     v_skip_holiday     BPM_PAYCODE_CFG.SKIP_HOLIDAY%TYPE;
     -- 58号:特殊假期(时间段型)配置化——是否检查排班/默认起点/最小时数/时数增量
@@ -874,7 +895,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       v_payrule := v_cfg_payrule;
     END IF;
 
-    -- 68号:配置表 DURATION_UNIT 列已删,单位只取单据自带值;空值按 HOUR 兜底
+    -- 68号:配置表 DURATION_UNIT 列已删,单位只取暂存行值;空值按 HOUR 兜底
     v_unit   := NVL(p_tmp.DURATION_UNIT, 'HOUR');
     v_action := CASE WHEN p_tmp.OPERATION_TYPE = PKG_LEAVE_CONST.C_OP_MODIFY THEN 2 ELSE 1 END;
 
@@ -920,6 +941,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       v_gran         NUMBER;
       v_wsum         NUMBER := 0;
       v_alloc_sum    NUMBER := 0;
+      v_total_units  PLS_INTEGER;
+      v_alloc_units  PLS_INTEGER;
+      v_remaining_units PLS_INTEGER;
+      v_min_units    PLS_INTEGER;
+      v_max_units    PLS_INTEGER;
+      v_lower_units  PLS_INTEGER;
+      v_upper_units  PLS_INTEGER;
+      v_target_units PLS_INTEGER;
       v_net_h        NUMBER;
       v_ov_h         NUMBER;
       v_brk_ov       NUMBER;
@@ -1032,19 +1061,40 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         END LOOP;
 
         IF v_wsum > 0 THEN
-          v_alloc_sum := 0;
+          v_total_units := ROUND(v_total_hours / v_gran);
+          v_min_units := CEIL(NVL(v_min_hours, v_gran) / v_gran);
+          v_max_units := FLOOR(v_day_cap / v_gran);
+          IF ABS(v_total_hours - v_total_units * v_gran) > 0.01 THEN
+            RAISE_APPLICATION_ERROR(-20107,
+              '申请总时数不符合配置粒度，无法守恒分摊，转人工');
+          END IF;
+          IF v_max_units < v_min_units OR v_total_units < v_min_units * v_days THEN
+            RAISE_APPLICATION_ERROR(-20108,
+              '申请总时数小于逐日最小时数之和，转人工以避免超额分摊');
+          END IF;
+          v_alloc_units := 0;
           FOR k IN 1 .. v_days - 1 LOOP
-            v_h_arr(k) := ROUND((v_total_hours * v_w_arr(k) / v_wsum) / v_gran) * v_gran;
-            IF v_min_hours IS NOT NULL AND v_h_arr(k) < v_min_hours THEN
-              v_h_arr(k) := v_min_hours;
+            v_remaining_units := v_total_units - v_alloc_units;
+            v_lower_units := GREATEST(v_min_units,
+              v_remaining_units - v_max_units * (v_days - k));
+            v_upper_units := LEAST(v_max_units,
+              v_remaining_units - v_min_units * (v_days - k));
+            IF v_lower_units > v_upper_units THEN
+              RAISE_APPLICATION_ERROR(-20109,
+                '申请时数无法满足逐日最小/最大时数约束，转人工');
             END IF;
-            IF v_h_arr(k) > v_day_cap THEN
-              v_h_arr(k) := v_day_cap;
-            END IF;
-            v_alloc_sum := v_alloc_sum + v_h_arr(k);
+            v_target_units := ROUND(v_total_units * v_w_arr(k) / v_wsum);
+            v_target_units := GREATEST(v_lower_units,
+                                       LEAST(v_upper_units, v_target_units));
+            v_h_arr(k) := v_target_units * v_gran;
+            v_alloc_units := v_alloc_units + v_target_units;
           END LOOP;
-          v_h_arr(v_days) := GREATEST(NVL(v_min_hours, v_gran),
-                                      LEAST(v_day_cap, v_total_hours - v_alloc_sum));
+          v_remaining_units := v_total_units - v_alloc_units;
+          IF v_remaining_units < v_min_units OR v_remaining_units > v_max_units THEN
+            RAISE_APPLICATION_ERROR(-20110,
+              '最后一天时数超出逐日上下限，转人工以保持申请总量');
+          END IF;
+          v_h_arr(v_days) := v_remaining_units * v_gran;
           v_use_weighted := TRUE;
         END IF;
       END IF;
@@ -1204,9 +1254,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
           -- 59号:derive/slot_src/粒度留痕,区分新逻辑与已验证的小时单路径
           v_basis := '{"derive":"HOUR_GRAN",' ||
                      '"slot_src":"' || NVL(v_slot_src, 'APPLY_START') ||
-                     '","inc_hours":' || NVL(TO_CHAR(v_inc_hours), 'null') ||
-                     ',"min_hours":' || NVL(TO_CHAR(v_min_hours), 'null') ||
-                     ',"hours":' || TO_CHAR(v_day_hours) ||
+                   '","inc_hours":' || NVL(TO_CHAR(v_inc_hours, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,'''), 'null') ||
+                   ',"min_hours":' || NVL(TO_CHAR(v_min_hours, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,'''), 'null') ||
+                   ',"hours":' || TO_CHAR(v_day_hours, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''') ||
                      ',"payrule":"' || REPLACE(NVL(v_payrule, ''), '"', ' ') ||
                      '","date_type":"' || v_dtype ||
                      '","schedule_src":"vp_employeev42+vivo_calendardtm+SHIFTASSIGNMNT[F]' ||
@@ -1351,7 +1401,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     ELSIF REGEXP_LIKE(p_str, '^\d{4}-\d{2}-\d{2}$') THEN
       RETURN TO_DATE(p_str, 'yyyy-mm-dd');
     ELSE
-      RETURN TO_DATE(p_str);  -- 兜底:依赖会话 NLS(暴露脏数据)
+      RAISE_APPLICATION_ERROR(-20041,
+        '不支持的日期格式:' || SUBSTR(p_str, 1, 50));
     END IF;
   END fn_to_dt;
 
@@ -1381,6 +1432,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     v_emp_no      VARCHAR2(32);
     v_lt_key      VARCHAR2(30);
     v_doc_no      VARCHAR2(64);
+    v_doc_candidate VARCHAR2(4000);
     v_app_key     VARCHAR2(20);
 
     v_has_prev    BOOLEAN;
@@ -1390,6 +1442,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     v_prev_s      DATE;
     v_prev_e      DATE;
     v_prev_dur    NUMBER(8,2);
+    v_prev_unit   VARCHAR2(10);
     v_prev_ss     VARCHAR2(2);
     v_prev_es     VARCHAR2(2);
     v_prev_app    DATE;
@@ -1405,7 +1458,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
     CURSOR c_stg IS
       SELECT s.ROWID AS stg_rowid,
              s.FBPMDOCSN, s.MAPBPMDOCSN, s.APPLYER_NUMBER, s.LEAVE_TYPE_BPM,
-             s.START_TIME, s.END_TIME, s.DURATION, s.PUSHNODE, s.ISVALID,
+              s.START_TIME, s.END_TIME, s.DURATION, s.DURATION_UNIT,
+              s.PUSHNODE, s.ISVALID,
              s.LEAVESTARTTIMESLOT, s.LEAVEENDTIMESLOT, s.APPROVE_TIME,
              COUNT(*) OVER (
                PARTITION BY TRIM(s.FBPMDOCSN),
@@ -1443,10 +1497,21 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         v_lt_key  := SUBSTR(REPLACE(TRIM(NVL(r.LEAVE_TYPE_BPM, 'NA')), '#', '_'), 1, 20);
 
         IF r.same_key_cnt > 1 AND v_start IS NOT NULL THEN
-          v_doc_no := SUBSTR(v_bpm_doc || '#' || v_emp_no || '#' ||
-                             SUBSTR(v_lt_key, 1, 10) || '#' || TO_CHAR(v_start, 'MMDDHH24MI'), 1, 64);
+          v_doc_candidate := v_bpm_doc || '#' || v_emp_no || '#' ||
+                             SUBSTR(v_lt_key, 1, 10) || '#' || TO_CHAR(v_start, 'MMDDHH24MI');
         ELSE
-          v_doc_no := SUBSTR(v_bpm_doc || '#' || v_emp_no || '#' || v_lt_key, 1, 64);
+          v_doc_candidate := v_bpm_doc || '#' || v_emp_no || '#' || v_lt_key;
+        END IF;
+        IF LENGTHB(v_doc_candidate) > 64 THEN
+          RAISE_APPLICATION_ERROR(-20104,
+            '组合DOC_NO超过64字节，转人工以避免截断碰撞，BPM单号=' ||
+            SUBSTR(v_bpm_doc, 1, 40));
+        END IF;
+        v_doc_no := v_doc_candidate;
+        IF r.DURATION_UNIT IS NOT NULL AND
+           UPPER(TRIM(r.DURATION_UNIT)) NOT IN ('HOUR', 'DAY') THEN
+          RAISE_APPLICATION_ERROR(-20105,
+            '非法DURATION_UNIT:' || SUBSTR(r.DURATION_UNIT, 1, 20));
         END IF;
 
         v_app_key := NVL(TO_CHAR(v_app, 'YYYYMMDDHH24MISS'), 'NULL');
@@ -1471,13 +1536,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         v_prev_app := NULL;
         BEGIN
           SELECT DOC_VERSION, OPERATION_TYPE, LEAVE_TYPE_BPM,
-                 APPLY_START, APPLY_END, APPLY_DURATION,
+                 APPLY_START, APPLY_END, APPLY_DURATION, DURATION_UNIT,
                  LEAVE_START_SLOT, LEAVE_END_SLOT, APPROVE_TIME
             INTO v_prev_ver, v_prev_op, v_prev_lt,
-                 v_prev_s, v_prev_e, v_prev_dur,
+                 v_prev_s, v_prev_e, v_prev_dur, v_prev_unit,
                  v_prev_ss, v_prev_es, v_prev_app
             FROM (SELECT DOC_VERSION, OPERATION_TYPE, LEAVE_TYPE_BPM,
-                         APPLY_START, APPLY_END, APPLY_DURATION,
+                         APPLY_START, APPLY_END, APPLY_DURATION, DURATION_UNIT,
                          LEAVE_START_SLOT, LEAVE_END_SLOT, APPROVE_TIME
                     FROM LEAVE_RAW_RECORD
                    WHERE DOC_NO = v_doc_no
@@ -1515,6 +1580,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
             AND NVL(v_prev_s, DATE '1900-01-01') = NVL(v_start, DATE '1900-01-01')
             AND NVL(v_prev_e, DATE '1900-01-01') = NVL(v_end, DATE '1900-01-01')
             AND NVL(v_prev_dur, -1) = NVL(r.DURATION, -1)
+            AND NVL(UPPER(TRIM(v_prev_unit)), 'HOUR') =
+                NVL(UPPER(TRIM(r.DURATION_UNIT)), 'HOUR')
             AND NVL(TRIM(v_prev_ss), '~') = NVL(TRIM(r.LEAVESTARTTIMESLOT), '~')
             AND NVL(TRIM(v_prev_es), '~') = NVL(TRIM(r.LEAVEENDTIMESLOT), '~') THEN
             v_skip := v_skip + 1;
@@ -1541,7 +1608,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
              v_start,
              v_end,
              r.DURATION,
-             'HOUR',
+             NVL(UPPER(TRIM(r.DURATION_UNIT)), 'HOUR'),
              r.LEAVESTARTTIMESLOT,
              r.LEAVEENDTIMESLOT,
              v_app,
@@ -1554,11 +1621,18 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         WHEN OTHERS THEN
           ROLLBACK TO sp_stg_row;
           v_err := v_err + 1;
+          pr_log_stage_error(p_batch_id, r.stg_rowid, r.FBPMDOCSN,
+                             r.APPLYER_NUMBER, r.LEAVE_TYPE_BPM, SQLERRM);
           DBMS_OUTPUT.PUT_LINE('sp_stage_to_raw 行异常跳过 DOC=' ||
                                NVL(r.FBPMDOCSN, 'NULL') || ' EMP=' ||
                                NVL(r.APPLYER_NUMBER, 'NULL') || ' ERR=' || SUBSTR(SQLERRM, 1, 200));
       END;
     END LOOP;
+
+    IF v_err > 0 THEN
+      RAISE_APPLICATION_ERROR(-20106,
+        'sp_stage_to_raw发现 ' || v_err || ' 条异常，已整体回滚并写入LEAVE_STAGE_ERROR_LOG');
+    END IF;
 
     -- ------------------------------------------------------------------------
     -- Phase 2: 修改单全量快照差集 -> 自动给「被删除的人员/假种行」补插 CANCEL
@@ -1846,8 +1920,14 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
   -- --------------------------------------------------------------------------
   PROCEDURE sp_extract(p_batch_id IN VARCHAR2) IS
     v_cnt NUMBER;
+    v_lock_batch VARCHAR2(64);
   BEGIN
-    EXECUTE IMMEDIATE 'TRUNCATE TABLE LEAVE_EXTRACT_TMP';
+    SELECT BATCH_ID
+      INTO v_lock_batch
+      FROM LEAVE_BATCH
+     WHERE BATCH_ID = p_batch_id
+       FOR UPDATE;
+    DELETE FROM LEAVE_EXTRACT_TMP WHERE BATCH_ID = p_batch_id;
     INSERT INTO LEAVE_EXTRACT_TMP
         (TMP_ID, RAW_ID, DOC_NO, DOC_VERSION, OPERATION_TYPE,
          EMPLOYEE_NO, LEAVE_TYPE_BPM, APPLY_START, APPLY_END, APPLY_DURATION,
@@ -1878,7 +1958,13 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
   -- sp_parse 实现:见包头注释(需求3.1~3.11)
   -- --------------------------------------------------------------------------
   PROCEDURE sp_parse(p_batch_id IN VARCHAR2) IS
+    v_lock_batch VARCHAR2(64);
   BEGIN
+    SELECT BATCH_ID
+      INTO v_lock_batch
+      FROM LEAVE_BATCH
+     WHERE BATCH_ID = p_batch_id
+       FOR UPDATE;
     -- 2026-11-19 版本去重(必须):同一单据在同一批里出现多个 DOC_VERSION 时
     -- (如 v9/v10 两次推送落在同一批),旧实现给每个版本各派生一整套
     -- CANCEL + RESTORE + WRITE,而 pr_gen_cancel_tasks 的 c_prev 又都指向同一个
@@ -1961,8 +2047,48 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       END;
     END LOOP;
 
-    -- 需求3.10:同一批次同人同日多笔 ADD/CANCEL 任务,以最后审批日期为准裁决——
-    -- 仅保留 APPROVE_TIME 最新单据的任务可执行,其余置异常(不同单据之间裁决)
+    -- NULL 审批时间无法建立可靠先后关系。同人同日有多张单据且任一时间为空时，
+    -- 将冲突组全部转人工，避免 Oracle 三值逻辑让旧单和新单同时可执行。
+    UPDATE LEAVE_DAILY_DETAIL d
+       SET EXCEPTION_FLAG = 'Y',
+           EXCEPTION_REASON = SUBSTR(NVL(d.EXCEPTION_REASON || ';', '') ||
+             '同人同日多单且审批时间为空，无法安全裁决，转人工', 1, 4000),
+           UPDATED_TIME = SYSDATE
+     WHERE d.BATCH_ID = p_batch_id
+       AND d.EXCEPTION_FLAG = 'N'
+       AND d.TASK_TYPE IN (PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE,
+                           PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE)
+       AND EXISTS (
+             SELECT 1
+               FROM LEAVE_DAILY_DETAIL x
+              WHERE x.BATCH_ID = d.BATCH_ID
+                AND x.DETAIL_ID <> d.DETAIL_ID
+                AND x.DOC_NO <> d.DOC_NO
+                AND x.EMPLOYEE_NO = d.EMPLOYEE_NO
+                AND x.LEAVE_DATE = d.LEAVE_DATE
+                AND x.EXCEPTION_FLAG = 'N'
+                AND x.TASK_TYPE IN (PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE,
+                                    PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE)
+                AND (
+                  EXISTS (
+                    SELECT 1
+                      FROM LEAVE_RAW_RECORD rd
+                     WHERE rd.DOC_NO = d.DOC_NO
+                       AND rd.DOC_VERSION = d.DOC_VERSION
+                       AND rd.APPROVE_TIME IS NULL
+                  )
+                  OR EXISTS (
+                    SELECT 1
+                      FROM LEAVE_RAW_RECORD rx
+                     WHERE rx.DOC_NO = x.DOC_NO
+                       AND rx.DOC_VERSION = x.DOC_VERSION
+                       AND rx.APPROVE_TIME IS NULL
+                  )
+                )
+           );
+
+    -- 需求3.10:同一批次同人同日多笔 ADD/CANCEL 任务,以最后审批日期为准裁决。
+    -- NULL 冲突组已在上一步转人工，这里只比较双方均有审批时间的记录。
     UPDATE LEAVE_DAILY_DETAIL d
        SET EXCEPTION_FLAG   = 'Y',
            EXCEPTION_REASON = SUBSTR(NVL(d.EXCEPTION_REASON || ';', '') ||
@@ -1982,14 +2108,16 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
                       AND x.EXCEPTION_FLAG = 'N'
                       AND x.TASK_TYPE IN (PKG_LEAVE_CONST.C_TASK_WRITE_PAYCODE,
                                           PKG_LEAVE_CONST.C_TASK_CANCEL_PAYCODE)
-                      AND (SELECT rr.APPROVE_TIME
-                             FROM LEAVE_RAW_RECORD rr
-                            WHERE rr.DOC_NO = x.DOC_NO
-                              AND rr.DOC_VERSION = x.DOC_VERSION)
-                          > (SELECT r2.APPROVE_TIME
-                               FROM LEAVE_RAW_RECORD r2
-                              WHERE r2.DOC_NO = d.DOC_NO
-                                AND r2.DOC_VERSION = d.DOC_VERSION));
+                      AND EXISTS (
+                            SELECT 1
+                              FROM LEAVE_RAW_RECORD rr,
+                                   LEAVE_RAW_RECORD r2
+                             WHERE rr.DOC_NO = x.DOC_NO
+                               AND rr.DOC_VERSION = x.DOC_VERSION
+                               AND r2.DOC_NO = d.DOC_NO
+                               AND r2.DOC_VERSION = d.DOC_VERSION
+                               AND rr.APPROVE_TIME > r2.APPROVE_TIME
+                          ));
 
     refresh_doc_status(p_batch_id);
     DELETE FROM LEAVE_EXTRACT_TMP WHERE BATCH_ID = p_batch_id;  -- 清除已处理行
@@ -2015,8 +2143,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       MERGE INTO LEAVE_DOC_STATUS s
       USING (SELECT d1.DOC_NO, d1.DOC_VERSION,
                     MAX(d1.EMPLOYEE_NO) AS EMPLOYEE_NO,
-                    COUNT(*) AS TOTAL_CNT,
-                    SUM(CASE WHEN d1.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                    COUNT(CASE WHEN NVL(d1.EXCEPTION_FLAG, 'N') = 'N' THEN 1 END) AS TOTAL_CNT,
+                    SUM(CASE WHEN NVL(d1.EXCEPTION_FLAG, 'N') = 'Y'
+                             THEN 1 ELSE 0 END) AS EXCEPTION_CNT,
+                    SUM(CASE WHEN NVL(d1.EXCEPTION_FLAG, 'N') = 'N'
+                              AND d1.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
                              THEN 1 ELSE 0 END) AS SUCCESS_CNT
                FROM LEAVE_DAILY_DETAIL d1
               GROUP BY d1.DOC_NO, d1.DOC_VERSION) d
@@ -2027,6 +2158,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
           s.TOTAL_CNT    = d.TOTAL_CNT,
           s.SUCCESS_CNT  = d.SUCCESS_CNT,
           s.DOC_STATUS   = CASE
+                             WHEN d.EXCEPTION_CNT > 0 THEN 'MANUAL'
                              WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'  -- 需求7:全部成功才完成
                              WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
                              ELSE 'PROCESSING'
@@ -2036,6 +2168,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         INSERT (DOC_NO, DOC_VERSION, EMPLOYEE_NO, TOTAL_CNT, SUCCESS_CNT, DOC_STATUS)
         VALUES (d.DOC_NO, d.DOC_VERSION, d.EMPLOYEE_NO, d.TOTAL_CNT, d.SUCCESS_CNT,
                 CASE
+                  WHEN d.EXCEPTION_CNT > 0 THEN 'MANUAL'
                   WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'
                   WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
                   ELSE 'PROCESSING'
@@ -2044,8 +2177,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
       MERGE INTO LEAVE_DOC_STATUS s
       USING (SELECT d1.DOC_NO, d1.DOC_VERSION,
                     MAX(d1.EMPLOYEE_NO) AS EMPLOYEE_NO,
-                    COUNT(*) AS TOTAL_CNT,
-                    SUM(CASE WHEN d1.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
+                    COUNT(CASE WHEN NVL(d1.EXCEPTION_FLAG, 'N') = 'N' THEN 1 END) AS TOTAL_CNT,
+                    SUM(CASE WHEN NVL(d1.EXCEPTION_FLAG, 'N') = 'Y'
+                             THEN 1 ELSE 0 END) AS EXCEPTION_CNT,
+                    SUM(CASE WHEN NVL(d1.EXCEPTION_FLAG, 'N') = 'N'
+                              AND d1.STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS
                              THEN 1 ELSE 0 END) AS SUCCESS_CNT
                FROM LEAVE_DAILY_DETAIL d1
               WHERE (d1.DOC_NO, d1.DOC_VERSION) IN (
@@ -2060,6 +2196,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
           s.TOTAL_CNT    = d.TOTAL_CNT,
           s.SUCCESS_CNT  = d.SUCCESS_CNT,
           s.DOC_STATUS   = CASE
+                             WHEN d.EXCEPTION_CNT > 0 THEN 'MANUAL'
                              WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'  -- 需求7:全部成功才完成
                              WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
                              ELSE 'PROCESSING'
@@ -2069,6 +2206,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_parse IS
         INSERT (DOC_NO, DOC_VERSION, EMPLOYEE_NO, TOTAL_CNT, SUCCESS_CNT, DOC_STATUS)
         VALUES (d.DOC_NO, d.DOC_VERSION, d.EMPLOYEE_NO, d.TOTAL_CNT, d.SUCCESS_CNT,
                 CASE
+                  WHEN d.EXCEPTION_CNT > 0 THEN 'MANUAL'
                   WHEN d.TOTAL_CNT = d.SUCCESS_CNT THEN 'COMPLETED'
                   WHEN d.SUCCESS_CNT > 0          THEN 'PARTIAL'
                   ELSE 'PROCESSING'

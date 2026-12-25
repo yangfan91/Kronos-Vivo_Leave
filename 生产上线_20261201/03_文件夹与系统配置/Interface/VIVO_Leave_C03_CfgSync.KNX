@@ -33,7 +33,7 @@
 <Delimiter>[,]</Delimiter>
 <VariableFields>
 </VariableFields>
-<SQLQuery>[SELECT pkg_leave_cfg_sync.f_sync_from_tbl(&apos;N&apos;) AS R FROM DUAL]</SQLQuery>
+<SQLQuery>[SELECT pkg_leave_cfg_sync.f_sync_from_tbl(&apos;Y&apos;) AS R FROM DUAL]</SQLQuery>
 <SourceProfile></SourceProfile>
 <LinkPassword></LinkPassword>
 <OutputRecords>

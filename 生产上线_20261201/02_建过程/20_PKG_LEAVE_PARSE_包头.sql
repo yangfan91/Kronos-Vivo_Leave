@@ -99,8 +99,8 @@ CREATE OR REPLACE PACKAGE pkg_leave_parse IS
   -- 需求:需求2.1
   -- 入参:p_batch_id  本次解析批次号(写入 LEAVE_EXTRACT_TMP.BATCH_ID)
   -- 出参:无
-  -- 说明:TRUNCATE LEAVE_EXTRACT_TMP 后,插入"在处理表 LEAVE_DAILY_DETAIL 中
-  --       不存在同 DOC_NO + DOC_VERSION 记录"的原始记录。
+  -- 说明:按批次锁定 LEAVE_BATCH 行，仅清理并重建本批 LEAVE_EXTRACT_TMP，
+  --       不触碰其他批次;插入处理表中尚无同 DOC_NO + DOC_VERSION 的原始记录。
   -- --------------------------------------------------------------------------
   PROCEDURE sp_extract(p_batch_id IN VARCHAR2);
 

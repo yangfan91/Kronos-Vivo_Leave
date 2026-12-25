@@ -345,7 +345,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_full_day IS
     END IF;
   EXCEPTION
     WHEN OTHERS THEN
-      ROLLBACK;   -- 明细级异常已逐条处理，这里只兜底批级
+      ROLLBACK;
+      RAISE;      -- 批级异常不得被 S06X 当作成功步骤吞掉
   END sp_full_day_route;
 
 END pkg_leave_full_day;

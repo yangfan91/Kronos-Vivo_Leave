@@ -1,7 +1,7 @@
 -- ============================================================================
 -- 70_配置种子数据.sql   （生产上线初始配置，可选但推荐）
--- 口径：表A 21 行（BPM 假种 → 逻辑映射名，2列），表B 21 行（映射名 → 真实付码 + 配置 + 工资规则/启停/生效日，14列）
--- 来源：69.3 表A 名单 + 71.4 表B 样例 + 71 号 §3.1 的 AL/年假 口径
+-- 口径：表A/表B 与当前 C01/C02 TBL 对齐，各 20 行数据
+-- 来源：生产上线_20261201/03_文件夹与系统配置/Interface 中的 TBL 文件
 -- 说明：
 --   1) 本脚本只是把初始配置直接灌进正式表，缩短上线时间；
 --   2) 客户后续在 WFC 界面改 .TBL，由 C01/C02 覆盖同步，不依赖本脚本；
@@ -38,10 +38,6 @@ INSERT ALL
                         PAYRULE, MIN_HOURS, UNIT, MAX_HOURS, SKIP_HOLIDAY, CHECK_SCHEDULE,
                         DEFAULT_START, ENABLED, EFFECTIVE_DATE, REMARK)
        VALUES (SEQ_BPM_PAYCODE_CFG.NEXTVAL, '年假', 'CN-LV-AL年假', 'CN-LV-AL休息日年假', NULL, NULL, 0.5, 0.5, 8, 'N', 'Y', NULL, 'Y', NULL, NULL)
-  INTO BPM_PAYCODE_CFG (CFG_ID, KRONOS_LEAVE_CODE, WORKDAY_PAYCODE, RESTDAY_PAYCODE, HOLIDAY_PAYCODE,
-                        PAYRULE, MIN_HOURS, UNIT, MAX_HOURS, SKIP_HOLIDAY, CHECK_SCHEDULE,
-                        DEFAULT_START, ENABLED, EFFECTIVE_DATE, REMARK)
-       VALUES (SEQ_BPM_PAYCODE_CFG.NEXTVAL, 'AL', 'CN-LV-AL年假', 'CN-LV-AL休息日年假', NULL, NULL, 0.5, 0.5, 8, 'N', 'Y', NULL, 'Y', NULL, NULL)
   INTO BPM_PAYCODE_CFG (CFG_ID, KRONOS_LEAVE_CODE, WORKDAY_PAYCODE, RESTDAY_PAYCODE, HOLIDAY_PAYCODE,
                         PAYRULE, MIN_HOURS, UNIT, MAX_HOURS, SKIP_HOLIDAY, CHECK_SCHEDULE,
                         DEFAULT_START, ENABLED, EFFECTIVE_DATE, REMARK)
@@ -109,13 +105,12 @@ INSERT ALL
 SELECT 1 FROM DUAL;
 
 -- ---------------------------------------------------------------------------
--- §2 表A：21 行（仅 BPM_LEAVE_NAME / KRONOS_LEAVE_CODE 两列；三列配置在表B，§1 已填 NULL/Y/NULL）
+-- §2 表A：20 行（仅 BPM_LEAVE_NAME / KRONOS_LEAVE_CODE 两列；三列配置在表B，§1 已填 NULL/Y/NULL）
 -- ---------------------------------------------------------------------------
 INSERT INTO BPM_LEAVE_TYPE_MAP (MAP_ID, BPM_LEAVE_NAME, KRONOS_LEAVE_CODE) VALUES (SEQ_BPM_LEAVE_TYPE_MAP.NEXTVAL, 'sick', 'sick');
 INSERT INTO BPM_LEAVE_TYPE_MAP (MAP_ID, BPM_LEAVE_NAME, KRONOS_LEAVE_CODE) VALUES (SEQ_BPM_LEAVE_TYPE_MAP.NEXTVAL, 'Injury', 'Injury');
 INSERT INTO BPM_LEAVE_TYPE_MAP (MAP_ID, BPM_LEAVE_NAME, KRONOS_LEAVE_CODE) VALUES (SEQ_BPM_LEAVE_TYPE_MAP.NEXTVAL, 'Paternity', 'Paternity');
-INSERT INTO BPM_LEAVE_TYPE_MAP (MAP_ID, BPM_LEAVE_NAME, KRONOS_LEAVE_CODE) VALUES (SEQ_BPM_LEAVE_TYPE_MAP.NEXTVAL, '年假', '年假');
-INSERT INTO BPM_LEAVE_TYPE_MAP (MAP_ID, BPM_LEAVE_NAME, KRONOS_LEAVE_CODE) VALUES (SEQ_BPM_LEAVE_TYPE_MAP.NEXTVAL, 'AL', 'AL');
+INSERT INTO BPM_LEAVE_TYPE_MAP (MAP_ID, BPM_LEAVE_NAME, KRONOS_LEAVE_CODE) VALUES (SEQ_BPM_LEAVE_TYPE_MAP.NEXTVAL, 'AL', '年假');
 INSERT INTO BPM_LEAVE_TYPE_MAP (MAP_ID, BPM_LEAVE_NAME, KRONOS_LEAVE_CODE) VALUES (SEQ_BPM_LEAVE_TYPE_MAP.NEXTVAL, 'NP', 'NP');
 INSERT INTO BPM_LEAVE_TYPE_MAP (MAP_ID, BPM_LEAVE_NAME, KRONOS_LEAVE_CODE) VALUES (SEQ_BPM_LEAVE_TYPE_MAP.NEXTVAL, 'LV NP', 'LV NP');
 INSERT INTO BPM_LEAVE_TYPE_MAP (MAP_ID, BPM_LEAVE_NAME, KRONOS_LEAVE_CODE) VALUES (SEQ_BPM_LEAVE_TYPE_MAP.NEXTVAL, 'maternity', 'maternity');
@@ -136,7 +131,7 @@ INSERT INTO BPM_LEAVE_TYPE_MAP (MAP_ID, BPM_LEAVE_NAME, KRONOS_LEAVE_CODE) VALUE
 COMMIT;
 
 -- ---------------------------------------------------------------------------
--- §3 验收：两表各 21 行，且表A 每个映射名都能在表B 找到（孤儿 0 行）
+-- §3 验收：两表各 20 行，且表A 每个映射名都能在表B 找到（孤儿 0 行）
 -- ---------------------------------------------------------------------------
 SELECT (SELECT COUNT(*) FROM BPM_LEAVE_TYPE_MAP) AS A_CNT,
        (SELECT COUNT(*) FROM BPM_PAYCODE_CFG)    AS B_CNT
