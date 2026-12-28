@@ -117,7 +117,7 @@
 1. 现有 `VIVO_BPMLeaveSync`（24 步）→ 改名 `VIVO_Leave_OLD_FullChain`，设 **Disabled / 不挂调度**，**不要删**。
 2. 理由：新老 Process 引用同一批 RUNNING 批。并存会出现两处 S02 抢建批、两处 S21 抢收口 → 串批。
 3. **⚠ 若现网老接口为请假+出差合跑的 `VIVO_BPMLeaveTravelImport`（50 步）**：切流前先确认出差同步是否仍在该 Process 中——若是，**仅禁用请假相关 Step**，不要把整条 Process 直接 Disabled 以免误断出差同步。
-4. **S01 初始水位对齐（🔴 已实证）**：BPM 源库实查确认 `syncbpmflag` **无 `=1` 数据**（旧接口不回写该标记），`S01` **严禁删除 `SyncCreateDate > trunc(sysdate - 5)` 条件**；首轮切流前务必按总纲阶段 6.5 改为 `GREATEST(trunc(sysdate - 5), to_date('<老接口末次运行开始时间-1分钟>', 'yyyy/mm/dd hh24:mi:ss'))`。
+4. **S01 五天窗口核验（🔴 已实证）**：BPM 源库实查确认 `syncbpmflag` **无 `=1` 数据**，旧接口成功处理后不会回写该标记。本次保持 S01 现有 SQL，即 `syncbpmflag = 0` 且 `SyncCreateDate > trunc(sysdate - 5)`。五天内的候选行可能重复读取，由 `sp_stage_to_raw` 按 `DOC_NO/DOC_VERSION` 幂等拦截重复落地；五天前的候选行不会自动读取，需按总纲阶段 6.5 核查并在必要时补数。不要按 `syncbpmflag` 判断处理完成状态。
 5. 回滚时反向操作即可（新 6 个 Disabled，老的恢复 Enabled）。
 
 ---
