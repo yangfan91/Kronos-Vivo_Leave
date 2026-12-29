@@ -75,6 +75,15 @@
 | 3 | `VIVO_Leave_S18_M6_HideShift` | XML | Source 见 `51` [7/8]（7 列，阶段B 隐藏段） |
 | 4 | `VIVO_Leave_S19_AfterCut` | DB | `f_run('S19')` |
 
+S18 在 Interface Designer 的 `1st Day Add Hide Pay Code` 下核对以下两项。以 `Schedule.ScheduleItems.SchedulePayCodeEdit` 为起点。
+
+| 字段 | 取值 |
+|---|---|
+| `Comments.Comment.CommentText` | 目标环境已启用且适用的预定义注释，如 `排班注释` |
+| `Comments.Comment.Notes.Note.Text` | `:CommentText`，取 Source 第 6 列 `COMMENT_TEXT`，值为 `BATCH_ID/DETAIL_ID` |
+
+部署前检查 Preview Output 和实际 XML。S19 通过 `SHIFTASSIGNID` 找到 `SHFTASGNCOMNTMM`，再按 `COMNTNOTEID` 核对 `COMNTNOTEDTL` 中未删除的备注。仅当员工、付码、起始分钟、时长（容差 60 秒）和标记匹配唯一一条有效排班付码时通过。若写入已成功但核验失败，先核对原批次备注，避免重发 S18。
+
 > `VIVO_Leave_S23_M6UnhideShift`（露出段恢复）**不建、不放进 Process**（48 号 P2 未上线，DB 无派生，恒 0 行）。
 
 ### IF6 `VIVO_Leave_IF6_Compensate`

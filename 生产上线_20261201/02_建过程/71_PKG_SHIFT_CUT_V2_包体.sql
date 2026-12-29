@@ -21,7 +21,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
 
   -- 私有：核验 HIDE 隐藏付码。
   -- S17 写前防重允许按员工/日期/起点/时长识别已有旧付码；S19 写后核验必须带
-  -- 本次 S18 写入的 COMMENTTEXT，避免把历史同值付码误认成本次写入。
+  -- 本次 S18 写入的 Notes.Note.Text，避免把历史同值付码误认成本次写入。
   FUNCTION f_verify_hide_paycode(p_emp        IN VARCHAR2,
                                  p_date       IN DATE,
                                  p_hide_after IN VARCHAR2,
@@ -33,6 +33,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     v_expect_s  NUMBER := 0;
     v_cnt       NUMBER := 0;
     v_sec       NUMBER := 0;
+    v_start_at  DATE;
+    v_assign_id NUMBER;
     v_sql       VARCHAR2(4000);
   BEGIN
     IF REGEXP_LIKE(v_trim, '^HIDE:[0-9]{2}:[0-9]{2}:') THEN
@@ -100,30 +102,49 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
       RETURN FALSE;
     END IF;
 
-    -- S19 写后核验：COMMENTTEXT 通过动态 SQL 读取，避免包编译依赖不同 Kronos 视图版本。
-    -- 视图没有该列时必须返回不可核验，不能退回到宽条件匹配造成假成功。
+    -- S19：SHIFTID 可以为空。用 SHIFTASSIGNID 关联同一付码上的有效备注。
+    -- COMMENTTEXT 是预定义注释，批次号/明细号保存在 COMNTNOTETXT。
+    IF NOT REGEXP_LIKE(v_trim, '^HIDE:([01][0-9]|2[0-3]):[0-5][0-9]:[0-9]{1,4}([.][0-9]{1,2})?$')
+       OR NVL(v_expect_s, 0) <= 0 THEN
+      p_info := 'NOT_VERIFIABLE:INVALID_HIDE';
+      RETURN FALSE;
+    END IF;
+    v_start_at := TRUNC(p_date) + TO_NUMBER(SUBSTR(v_start_hm, 1, 2)) / 24
+                                + TO_NUMBER(SUBSTR(v_start_hm, 4, 2)) / 1440;
     BEGIN
-      v_sql :=
-        'SELECT COUNT(*), NVL(MAX(s.PCETIMEINSECONDS), 0) ' ||
-        '  FROM vp_paycodeeditschd s ' ||
-        ' WHERE s.PERSONNUM = :1 ' ||
-        '   AND TRUNC(s.SHIFTSTARTDATE) = TRUNC(:2) ' ||
-        '   AND s.PAYCODENAME = :3 ' ||
-        '   AND TRIM(s.COMMENTTEXT) = TRIM(:4) ' ||
-        '   AND (:5 IS NULL OR TO_CHAR(s.SHIFTSTARTDATE, ''HH24:MI'') = :5) ' ||
-        '   AND (:6 <= 0 OR ABS(s.PCETIMEINSECONDS - :6) <= 60)';
-      EXECUTE IMMEDIATE v_sql INTO v_cnt, v_sec
-        USING p_emp, p_date, C_HIDE_PAYCODE, p_marker, v_start_hm, v_start_hm,
-              v_expect_s, v_expect_s;
+      v_sql := q'~
+        SELECT COUNT(DISTINCT sa.SHIFTASSIGNID), MIN(sa.SHIFTASSIGNID), MAX(sc.PCESECSQTY)
+          FROM SHIFTASSIGNMNT sa
+          JOIN JAIDS j ON j.EMPLOYEEID = sa.EMPLOYEEID
+          JOIN PERSON p ON p.PERSONID = j.PERSONID
+          JOIN SHIFTCODE sc ON sc.SHIFTCODEID = sa.SHIFTCODEID
+          JOIN PAYCODE pc ON pc.PAYCODEID = sc.PAYCODEID
+         WHERE p.PERSONNUM = :1
+           AND sa.DELETEDSW = 0 AND sa.SHIFTTYPEID = 4
+           AND sa.SHIFTSTARTDATE >= :2 AND sa.SHIFTSTARTDATE < :3
+           AND pc.NAME = :4 AND ABS(sc.PCESECSQTY - :5) <= 60
+           AND EXISTS (
+                 SELECT 1
+                   FROM SHFTASGNCOMNTMM sm
+                   JOIN COMNTNOTEDTL nd ON nd.COMNTNOTEID = sm.COMNTNOTEID
+                  WHERE sm.SHIFTASSIGNID = sa.SHIFTASSIGNID
+                    AND nd.DELETEDSW = 0
+                    AND TRIM(nd.COMNTNOTETXT) = TRIM(:6))~';
+      EXECUTE IMMEDIATE v_sql INTO v_cnt, v_assign_id, v_sec
+        USING p_emp, v_start_at, v_start_at + 1/1440, C_HIDE_PAYCODE, v_expect_s, p_marker;
     EXCEPTION
       WHEN OTHERS THEN
-        p_info := 'NOT_VERIFIABLE:COMMENTTEXT_QUERY:' || SUBSTR(SQLERRM, 1, 180);
+        p_info := 'NOT_VERIFIABLE:COMNTNOTE_QUERY:' || SUBSTRB(SQLERRM, 1, 160);
         RETURN FALSE;
     END;
 
-    IF v_cnt > 0 THEN
-      p_info := 'SCHD_MARKED_OK:hm=' || NVL(v_start_hm, '*') || ',cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
+    IF v_cnt = 1 THEN
+      p_info := 'SCHD_MARKED_OK:assign=' || v_assign_id || ',hm=' || v_start_hm ||
+                ',sec=' || v_sec || ',marker=' || p_marker;
       RETURN TRUE;
+    ELSIF v_cnt > 1 THEN
+      p_info := 'AMBIGUOUS_MARKED:cnt=' || v_cnt || ',marker=' || p_marker;
+      RETURN FALSE;
     END IF;
 
     p_info := 'NOT_FOUND_MARKED:hm=' || NVL(v_start_hm, '*') || ',exp=' || v_expect_s || ',marker=' || SUBSTR(p_marker, 1, 80);
@@ -791,7 +812,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
                      UPDATED_TIME = SYSDATE
                WHERE DETAIL_ID = r.DETAIL_ID;
               pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
-                      '隐藏段已按本次 COMMENTTEXT 标记核验(起点与时长匹配休息时间付码)',
+                      '隐藏段已按本次排班备注标记、起点和时长核验',
                       r.SHIFT_AFTER || '|' || v_hide_info);
               v_ok := v_ok + 1;
             ELSE
@@ -801,7 +822,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
                      UPDATED_TIME = SYSDATE
                WHERE DETAIL_ID = r.DETAIL_ID;
               pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_RETRY, p_batch_id, r.RETRY_COUNT,
-                      '隐藏段写后未查到匹配的休息时间付码,转RETRY',
+                      '隐藏段写后未能唯一确认本次休息时间付码,转RETRY',
                       r.SHIFT_AFTER || '|' || v_hide_info);
               v_ng := v_ng + 1;
             END IF;
