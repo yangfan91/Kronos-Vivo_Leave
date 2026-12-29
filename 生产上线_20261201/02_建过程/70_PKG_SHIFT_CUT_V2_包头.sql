@@ -1,11 +1,15 @@
 CREATE OR REPLACE PACKAGE pkg_shift_cut_v2 IS
 
+  -- S17/S19/S20 共用。MATCH 唯一归属，MISSING 未发现，CONFLICT 冲突，UNKNOWN 查询失败。
+  FUNCTION f_check_hide(p_detail_id IN NUMBER, p_info OUT VARCHAR2) RETURN VARCHAR2;
+
   -- S17：核验 + 同日多笔合并 + 算隐藏段参数（StartTime / HideHours）
   --   需求4：当前有效班次 != SHIFT_BEFORE -> 转人工，绝不用历史快照覆盖
   --   需求3：同人同日多笔 WRITE_PAYCODE 的 ACT 区间取并集
   --   需求1：班次真实起止取自 SHIFTASSIGNMNT，不再写死 08:00-18:00
   -- 结果写入 SHIFT_AFTER 供 KNI 取用：
   --   'HIDE:HH24:MI:时长'        单段请假 -> 可自动下发隐藏段（阶段B）
+  --   'LINK:主明细号:HIDE:HH24:MI:时长' 合并明细，S18 不下发，S19 跟随主明细
   --   'FULL_CUT'                 请假覆盖整班 -> 走现有删整班链路（阶段A）
   --   'HOLD:HIDE:HH24:MI:时长'   已算出但开关未开，S19 转 RETRY 等启用（阶段A）
   --   'MANUAL:xxx'               多段/无交集/核验不符/时段不可得 -> FAILED+转人工

@@ -82,6 +82,10 @@ S18 在 Interface Designer 的 `1st Day Add Hide Pay Code` 下核对以下两项
 | `Comments.Comment.CommentText` | 目标环境已启用且适用的预定义注释，如 `排班注释` |
 | `Comments.Comment.Notes.Note.Text` | `:CommentText`，取 Source 第 6 列 `COMMENT_TEXT`，值为 `BATCH_ID/DETAIL_ID` |
 
+S17 将同批、同一员工同一天合并后起点和时长相同的隐藏段交给一条主明细。主明细保留 `HIDE:`，其余明细写入 `LINK:主明细号:HIDE:起点:时长`，等待 S19 同步主明细结果。S18 只取 `HIDE:%`，不要扩展到 `LINK:%`。
+
+S17、S19、S20 共用 `pkg_shift_cut_v2.f_check_hide`。跨批重试只接受同一主明细在 M7 的 REQUEUE 日志记录的原批次标记。同段付码缺少归属、存在多条或只有汇总数据时转人工。S20 跳过人工明细。
+
 部署前检查 Preview Output 和实际 XML。S19 通过 `SHIFTASSIGNID` 找到 `SHFTASGNCOMNTMM`，再按 `COMNTNOTEID` 核对 `COMNTNOTEDTL` 中未删除的备注。仅当员工、付码、起始分钟、时长（容差 60 秒）和标记匹配唯一一条有效排班付码时通过。若写入已成功但核验失败，先核对原批次备注，避免重发 S18。
 
 > `VIVO_Leave_S23_M6UnhideShift`（露出段恢复）**不建、不放进 Process**（48 号 P2 未上线，DB 无派生，恒 0 行）。

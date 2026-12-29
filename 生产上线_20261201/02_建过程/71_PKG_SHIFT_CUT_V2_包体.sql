@@ -19,137 +19,121 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
   -- S18 隐藏段写入的 Kronos 排班付码名（与 VIVO_Leave_S18_M6_HideShift.KNX 一致）
   C_HIDE_PAYCODE CONSTANT VARCHAR2(40) := '休息时间';
 
-  -- 私有：核验 HIDE 隐藏付码。
-  -- S17 写前防重允许按员工/日期/起点/时长识别已有旧付码；S19 写后核验必须带
-  -- 本次 S18 写入的 Notes.Note.Text，避免把历史同值付码误认成本次写入。
-  FUNCTION f_verify_hide_paycode(p_emp        IN VARCHAR2,
-                                 p_date       IN DATE,
-                                 p_hide_after IN VARCHAR2,
-                                 p_marker     IN VARCHAR2,
-                                 p_info       OUT VARCHAR2) RETURN BOOLEAN IS
-    v_trim      VARCHAR2(200) := TRIM(p_hide_after);
-    v_start_hm  VARCHAR2(5);
-    v_hours_txt VARCHAR2(40);
-    v_expect_s  NUMBER := 0;
-    v_cnt       NUMBER := 0;
-    v_sec       NUMBER := 0;
+  -- 关联明细只能引用同批、同人、同日、同一隐藏段的主任务。
+  PROCEDURE read_leader(p_detail_id IN NUMBER, p_after IN VARCHAR2,
+                        p_leader OUT NUMBER, p_status OUT VARCHAR2, p_flag OUT VARCHAR2) IS
+  BEGIN
+    SELECT m.DETAIL_ID, m.STATUS, NVL(m.EXCEPTION_FLAG,'N')
+      INTO p_leader, p_status, p_flag
+      FROM LEAVE_DAILY_DETAIL d
+      JOIN LEAVE_DAILY_DETAIL m ON m.BATCH_ID = d.BATCH_ID
+       AND m.EMPLOYEE_NO = d.EMPLOYEE_NO AND TRUNC(m.LEAVE_DATE) = TRUNC(d.LEAVE_DATE)
+       AND m.TASK_TYPE = 'SHIFT_CUT' AND m.DETAIL_ID <> d.DETAIL_ID
+      JOIN LEAVE_TASK_SHIFT_EXT x ON x.DETAIL_ID = m.DETAIL_ID
+     WHERE d.DETAIL_ID = p_detail_id AND d.TASK_TYPE = 'SHIFT_CUT'
+       AND m.DETAIL_ID = TO_NUMBER(REGEXP_SUBSTR(p_after,'[0-9]+',1,1))
+       AND x.SHIFT_AFTER LIKE 'HIDE:%'
+       AND p_after = 'LINK:' || m.DETAIL_ID || ':' || x.SHIFT_AFTER;
+  END read_leader;
+
+  FUNCTION f_check_hide(p_detail_id IN NUMBER, p_info OUT VARCHAR2) RETURN VARCHAR2 IS
+    v_emp       LEAVE_DAILY_DETAIL.EMPLOYEE_NO%TYPE;
+    v_day       DATE;
+    v_batch     LEAVE_DAILY_DETAIL.BATCH_ID%TYPE;
+    v_after     LEAVE_TASK_SHIFT_EXT.SHIFT_AFTER%TYPE;
+    v_owner     NUMBER := p_detail_id;
+    v_status    LEAVE_DAILY_DETAIL.STATUS%TYPE;
+    v_flag      CHAR(1);
     v_start_at  DATE;
-    v_assign_id NUMBER;
+    v_expect_s  NUMBER;
+    v_cnt       NUMBER;
+    v_marked    NUMBER;
+    v_assign    NUMBER;
+    v_sec       NUMBER;
+    v_marker    VARCHAR2(100);
+    v_actual    VARCHAR2(100);
     v_sql       VARCHAR2(4000);
   BEGIN
-    IF REGEXP_LIKE(v_trim, '^HIDE:[0-9]{2}:[0-9]{2}:') THEN
-      v_start_hm := SUBSTR(v_trim, 6, 5);
-    END IF;
-    v_hours_txt := REGEXP_SUBSTR(v_trim, '[^:]+$', 1, 1);
-    BEGIN
-      v_expect_s := ROUND(TO_NUMBER(v_hours_txt, '9990.99', 'NLS_NUMERIC_CHARACTERS=''.,''') * 3600);
-    EXCEPTION
-      WHEN OTHERS THEN
-        v_expect_s := 0;
-    END;
-
-    -- S17 写前防重：旧付码没有本项目标记时仍可按精确起点+时长跳过重复下发。
-    IF TRIM(p_marker) IS NULL THEN
-      BEGIN
-        v_sql :=
-          'SELECT COUNT(*), NVL(MAX(s.PCETIMEINSECONDS), 0) ' ||
-          '  FROM vp_paycodeeditschd s ' ||
-          ' WHERE s.PERSONNUM = :1 ' ||
-          '   AND TRUNC(s.SHIFTSTARTDATE) = TRUNC(:2) ' ||
-          '   AND s.PAYCODENAME = :3 ' ||
-          '   AND (:4 IS NULL OR TO_CHAR(s.SHIFTSTARTDATE, ''HH24:MI'') = :4) ' ||
-          '   AND (:5 <= 0 OR ABS(s.PCETIMEINSECONDS - :5) <= 60)';
-        EXECUTE IMMEDIATE v_sql INTO v_cnt, v_sec
-          USING p_emp, p_date, C_HIDE_PAYCODE, v_start_hm, v_start_hm,
-                v_expect_s, v_expect_s;
-      EXCEPTION
-        WHEN OTHERS THEN
-          p_info := 'NOT_VERIFIABLE:LEGACY_HIDE_QUERY:' || SUBSTR(SQLERRM, 1, 180);
-          RETURN FALSE;
-      END;
-      IF v_cnt > 0 THEN
-        p_info := 'SCHD_EXISTING_OK:hm=' || NVL(v_start_hm, '*') || ',cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
-        RETURN TRUE;
+    SELECT d.EMPLOYEE_NO, TRUNC(d.LEAVE_DATE), d.BATCH_ID, TRIM(x.SHIFT_AFTER)
+      INTO v_emp, v_day, v_batch, v_after
+      FROM LEAVE_DAILY_DETAIL d JOIN LEAVE_TASK_SHIFT_EXT x ON x.DETAIL_ID=d.DETAIL_ID
+     WHERE d.DETAIL_ID=p_detail_id AND d.TASK_TYPE='SHIFT_CUT';
+    IF v_after LIKE 'LINK:%' THEN
+      read_leader(p_detail_id,v_after,v_owner,v_status,v_flag);
+      IF v_flag='Y' THEN
+        p_info := 'MANUAL_LEADER:' || v_owner;
+        RETURN 'CONFLICT';
       END IF;
-
-      -- 写前防重的汇总视图兜底，保持原有跨周期/未汇总路径。
-      BEGIN
-        v_sql :=
-          'SELECT COUNT(*), NVL(MAX(g.GRP_SEC), 0) ' ||
-          '  FROM (SELECT t.WFCTOTALID, MAX(t.TIMEINSECONDS) AS GRP_SEC ' ||
-          '          FROM vp_totals t ' ||
-          '         WHERE t.PERSONNUM = :1 ' ||
-          '           AND t.WFCTOTALID IS NOT NULL ' ||
-          '           AND t.APPLYDATE >= TRUNC(:2) ' ||
-          '           AND t.APPLYDATE < TRUNC(:3) + 1 ' ||
-          '           AND t.PAYCODENAME = :4 ' ||
-          '           AND (:5 IS NULL OR TO_CHAR(t.STARTDTM, ''HH24:MI'') = :5) ' ||
-          '         GROUP BY t.WFCTOTALID) g ' ||
-          ' WHERE (:6 <= 0 OR ABS(g.GRP_SEC - :6) <= 60)';
-        EXECUTE IMMEDIATE v_sql INTO v_cnt, v_sec
-          USING p_emp, p_date, p_date, C_HIDE_PAYCODE, v_start_hm, v_start_hm,
-                v_expect_s, v_expect_s;
-      EXCEPTION
-        WHEN OTHERS THEN
-          p_info := 'NOT_VERIFIABLE:LEGACY_TOTALS_QUERY:' || SUBSTR(SQLERRM, 1, 180);
-          RETURN FALSE;
-      END;
-      IF v_cnt > 0 THEN
-        p_info := 'TOTALS_EXISTING_OK:hm=' || NVL(v_start_hm, '*') || ',cnt=' || v_cnt || ',sec=' || v_sec || ',exp=' || v_expect_s;
-        RETURN TRUE;
-      END IF;
-      p_info := 'NOT_FOUND_EXISTING:hm=' || NVL(v_start_hm, '*') || ',exp=' || v_expect_s;
-      RETURN FALSE;
+      v_after := SUBSTR(v_after,INSTR(v_after,':',1,2)+1);
     END IF;
-
-    -- S19：SHIFTID 可以为空。用 SHIFTASSIGNID 关联同一付码上的有效备注。
-    -- COMMENTTEXT 是预定义注释，批次号/明细号保存在 COMNTNOTETXT。
-    IF NOT REGEXP_LIKE(v_trim, '^HIDE:([01][0-9]|2[0-3]):[0-5][0-9]:[0-9]{1,4}([.][0-9]{1,2})?$')
-       OR NVL(v_expect_s, 0) <= 0 THEN
-      p_info := 'NOT_VERIFIABLE:INVALID_HIDE';
-      RETURN FALSE;
+    IF v_after IS NULL OR NOT REGEXP_LIKE(v_after,
+       '^HIDE:([01][0-9]|2[0-3]):[0-5][0-9]:[0-9]{1,4}([.][0-9]{1,2})?$') THEN
+      p_info := 'INVALID_HIDE';
+      RETURN 'CONFLICT';
     END IF;
-    v_start_at := TRUNC(p_date) + TO_NUMBER(SUBSTR(v_start_hm, 1, 2)) / 24
-                                + TO_NUMBER(SUBSTR(v_start_hm, 4, 2)) / 1440;
-    BEGIN
-      v_sql := q'~
-        SELECT COUNT(DISTINCT sa.SHIFTASSIGNID), MIN(sa.SHIFTASSIGNID), MAX(sc.PCESECSQTY)
-          FROM SHIFTASSIGNMNT sa
-          JOIN JAIDS j ON j.EMPLOYEEID = sa.EMPLOYEEID
-          JOIN PERSON p ON p.PERSONID = j.PERSONID
-          JOIN SHIFTCODE sc ON sc.SHIFTCODEID = sa.SHIFTCODEID
-          JOIN PAYCODE pc ON pc.PAYCODEID = sc.PAYCODEID
-         WHERE p.PERSONNUM = :1
-           AND sa.DELETEDSW = 0 AND sa.SHIFTTYPEID = 4
-           AND sa.SHIFTSTARTDATE >= :2 AND sa.SHIFTSTARTDATE < :3
-           AND pc.NAME = :4 AND ABS(sc.PCESECSQTY - :5) <= 60
-           AND EXISTS (
-                 SELECT 1
-                   FROM SHFTASGNCOMNTMM sm
-                   JOIN COMNTNOTEDTL nd ON nd.COMNTNOTEID = sm.COMNTNOTEID
-                  WHERE sm.SHIFTASSIGNID = sa.SHIFTASSIGNID
-                    AND nd.DELETEDSW = 0
-                    AND TRIM(nd.COMNTNOTETXT) = TRIM(:6))~';
-      EXECUTE IMMEDIATE v_sql INTO v_cnt, v_assign_id, v_sec
-        USING p_emp, v_start_at, v_start_at + 1/1440, C_HIDE_PAYCODE, v_expect_s, p_marker;
-    EXCEPTION
-      WHEN OTHERS THEN
-        p_info := 'NOT_VERIFIABLE:COMNTNOTE_QUERY:' || SUBSTRB(SQLERRM, 1, 160);
-        RETURN FALSE;
-    END;
-
-    IF v_cnt = 1 THEN
-      p_info := 'SCHD_MARKED_OK:assign=' || v_assign_id || ',hm=' || v_start_hm ||
-                ',sec=' || v_sec || ',marker=' || p_marker;
-      RETURN TRUE;
-    ELSIF v_cnt > 1 THEN
-      p_info := 'AMBIGUOUS_MARKED:cnt=' || v_cnt || ',marker=' || p_marker;
-      RETURN FALSE;
+    v_start_at := v_day + (TO_NUMBER(SUBSTR(v_after,6,2))*60 + TO_NUMBER(SUBSTR(v_after,9,2)))/1440;
+    v_expect_s := ROUND(TO_NUMBER(SUBSTR(v_after,12),'9990.99','NLS_NUMERIC_CHARACTERS=''.,''')*3600);
+    IF v_expect_s <= 0 THEN
+      p_info := 'INVALID_DURATION';
+      RETURN 'CONFLICT';
     END IF;
-
-    p_info := 'NOT_FOUND_MARKED:hm=' || NVL(v_start_hm, '*') || ',exp=' || v_expect_s || ',marker=' || SUBSTR(p_marker, 1, 80);
-    RETURN FALSE;
-  END f_verify_hide_paycode;
+    v_marker := v_batch || '/' || v_owner;
+    -- 先数全部同段付码，再数有归属的付码。REQUEUE 的 API_RESPONSE 保存原批号。
+    -- 同一 SHIFTASSIGNID 的重复备注不能放大计数，也不能掩盖另一条无标记付码。
+    v_sql := q'~
+      WITH marks AS (
+        SELECT CAST(:1 AS VARCHAR2(100)) AS marker FROM dual
+        UNION ALL
+        SELECT CAST(SUBSTR(TRIM(l.API_RESPONSE),1,64) || '/' || l.DETAIL_ID AS VARCHAR2(100))
+          FROM LEAVE_PROCESS_LOG l
+         WHERE l.DETAIL_ID=:2 AND l.STEP_CODE='M7_COMP' AND l.STATUS='REQUEUE'
+           AND LENGTH(TRIM(l.API_RESPONSE)) BETWEEN 1 AND 64
+      )
+      SELECT COUNT(DISTINCT sa.SHIFTASSIGNID),
+             COUNT(DISTINCT CASE WHEN mk.marker IS NOT NULL THEN sa.SHIFTASSIGNID END),
+             MIN(sa.SHIFTASSIGNID), MAX(sc.PCESECSQTY), MIN(mk.marker)
+        FROM SHIFTASSIGNMNT sa
+        JOIN JAIDS j ON j.EMPLOYEEID=sa.EMPLOYEEID
+        JOIN PERSON p ON p.PERSONID=j.PERSONID
+        JOIN SHIFTCODE sc ON sc.SHIFTCODEID=sa.SHIFTCODEID
+        JOIN PAYCODE pc ON pc.PAYCODEID=sc.PAYCODEID
+        LEFT JOIN SHFTASGNCOMNTMM sm ON sm.SHIFTASSIGNID=sa.SHIFTASSIGNID
+        LEFT JOIN COMNTNOTEDTL nd ON nd.COMNTNOTEID=sm.COMNTNOTEID AND nd.DELETEDSW=0
+        LEFT JOIN marks mk ON TRIM(nd.COMNTNOTETXT)=TO_NCHAR(mk.marker)
+       WHERE p.PERSONNUM=:3 AND sa.DELETEDSW=0 AND sa.SHIFTTYPEID=4
+         AND sa.SHIFTSTARTDATE>=:4 AND sa.SHIFTSTARTDATE<:5
+         AND pc.NAME=:6 AND ABS(sc.PCESECSQTY-:7)<=60~';
+    EXECUTE IMMEDIATE v_sql INTO v_cnt,v_marked,v_assign,v_sec,v_actual
+      USING v_marker,v_owner,v_emp,v_start_at,v_start_at+1/1440,C_HIDE_PAYCODE,v_expect_s;
+    IF v_cnt=1 AND v_marked=1 THEN
+      p_info := 'SCHD_MARKED_OK:assign='||v_assign||',hm='||SUBSTR(v_after,6,5)||
+                ',sec='||v_sec||',marker='||v_actual;
+      RETURN 'MATCH';
+    ELSIF v_cnt>0 THEN
+      p_info := 'HIDE_CONFLICT:cnt='||v_cnt||',marked='||v_marked||',expected='||v_marker;
+      RETURN 'CONFLICT';
+    END IF;
+    -- 汇总视图无排班备注，只用于拦截潜在重复写入。
+    EXECUTE IMMEDIATE q'~
+      SELECT COUNT(*) FROM vp_totals t
+       WHERE t.PERSONNUM=:1 AND t.APPLYDATE>=:2 AND t.APPLYDATE<:3
+         AND t.PAYCODENAME=:4 AND t.STARTDTM>=:5 AND t.STARTDTM<:6
+         AND ABS(t.TIMEINSECONDS-:7)<=60~'
+      INTO v_cnt USING v_emp,v_day,v_day+1,C_HIDE_PAYCODE,v_start_at,v_start_at+1/1440,v_expect_s;
+    IF v_cnt>0 THEN
+      p_info := 'TOTALS_ONLY:expected='||v_marker;
+      RETURN 'CONFLICT';
+    END IF;
+    p_info := 'NOT_FOUND_MARKED:marker='||v_marker;
+    RETURN 'MISSING';
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      p_info := 'INVALID_HIDE_REFERENCE:'||p_detail_id;
+      RETURN 'CONFLICT';
+    WHEN OTHERS THEN
+      p_info := 'NOT_VERIFIABLE:'||SUBSTRB(SQLERRM,1,300);
+      RETURN 'UNKNOWN';
+  END f_check_hide;
 
   -- 私有：员工是否存在于人员主数据视图
   -- 测试环境命中率极低（已定案跨环境差异），不能因此把整批 SHIFT_CUT 判 FAILED。
@@ -160,7 +144,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
       FROM vp_employeev42 WHERE personnum = p_emp;
     RETURN v_id IS NOT NULL;
   EXCEPTION
-    WHEN OTHERS THEN RETURN TRUE;
+    WHEN OTHERS THEN RETURN NULL;
   END f_emp_exists;
 
   -- 私有：当前有效班次号（SHIFTCODEID 数值文本）；查不到返回 NULL
@@ -280,7 +264,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     -- 查询内做 DML 必须声明自治事务，否则 ORA-14551。
     PRAGMA AUTONOMOUS_TRANSACTION;
     CURSOR c_cut IS
-      SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE, s.SHIFT_BEFORE,
+      SELECT d.DETAIL_ID, d.EMPLOYEE_NO, d.LEAVE_DATE, s.SHIFT_BEFORE, s.SHIFT_AFTER,
              d.RETRY_COUNT, d.ACTION_ORDER, d.REF_DETAIL_ID, d.KRONOS_PAYCODE
         FROM LEAVE_DAILY_DETAIL d
         LEFT JOIN LEAVE_TASK_SHIFT_EXT s ON s.DETAIL_ID = d.DETAIL_ID
@@ -288,7 +272,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
          AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
          AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
          AND NVL(d.EXCEPTION_FLAG, 'N') = 'N'
-       ORDER BY d.EMPLOYEE_NO, d.LEAVE_DATE, d.ACTION_ORDER, d.DETAIL_ID;
+       ORDER BY d.EMPLOYEE_NO, TRUNC(d.LEAVE_DATE),
+                CASE WHEN s.SHIFT_AFTER LIKE 'HIDE:%' THEN 0
+                     WHEN s.SHIFT_AFTER LIKE 'LINK:%' THEN 2 ELSE 1 END,
+                d.ACTION_ORDER, d.DETAIL_ID;
     TYPE t_cut IS TABLE OF c_cut%ROWTYPE;
     v_rows t_cut;
 
@@ -319,7 +306,84 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     v_manual  NUMBER := 0;
     v_skip    NUMBER := 0;
     v_hold    NUMBER := 0;
-    v_wait    NUMBER := 0;   -- 74号：进等待重算队列条数
+    v_wait    NUMBER := 0;
+    v_link    NUMBER := 0;
+    v_retry   NUMBER := 0;
+    TYPE t_leaders IS TABLE OF NUMBER INDEX BY VARCHAR2(300);
+    v_leaders t_leaders;
+
+    PROCEDURE retry_query(p_row c_cut%ROWTYPE, p_info VARCHAR2) IS
+    BEGIN
+      UPDATE LEAVE_DAILY_DETAIL
+         SET STATUS='RETRY', RETRY_COUNT=NVL(RETRY_COUNT,0)+1, UPDATED_TIME=SYSDATE
+       WHERE DETAIL_ID=p_row.DETAIL_ID;
+      pr_log2(p_row.DETAIL_ID,'RETRY',p_batch_id,NVL(p_row.RETRY_COUNT,0)+1,
+              'S17查询异常,禁止下发',p_info);
+      v_retry:=v_retry+1;
+    END retry_query;
+
+    PROCEDURE prepare_hide(p_row c_cut%ROWTYPE, p_after VARCHAR2, p_basis VARCHAR2,
+                           p_prior VARCHAR2 DEFAULT NULL, p_info VARCHAR2 DEFAULT NULL) IS
+      k VARCHAR2(300) := p_row.EMPLOYEE_NO||'/'||TO_CHAR(p_row.LEAVE_DATE,'YYYYMMDD')||'/'||p_after;
+      v_text VARCHAR2(200) := p_after;
+      v_info VARCHAR2(1000);
+      v_result VARCHAR2(30);
+      v_status LEAVE_DAILY_DETAIL.STATUS%TYPE;
+      v_flag CHAR(1) := 'N';
+      v_reason VARCHAR2(400);
+      v_id NUMBER;
+    BEGIN
+      IF p_prior IS NULL AND v_leaders.EXISTS(k) THEN
+        v_id := v_leaders(k);
+        v_text := 'LINK:'||v_id||':'||p_after;
+        pr_set_shift_after(p_row.DETAIL_ID,v_text);
+        read_leader(p_row.DETAIL_ID,v_text,v_id,v_status,v_flag);
+        v_reason := 'S17合并同一隐藏段,主明细='||v_id;
+        v_link := v_link+1;
+      ELSE
+        IF p_prior IS NULL THEN
+          pr_set_shift_after(p_row.DETAIL_ID,p_after);
+          v_result := f_check_hide(p_row.DETAIL_ID,v_info);
+        ELSE
+          v_result := p_prior;
+          v_info := p_info;
+        END IF;
+        CASE v_result
+          WHEN 'MISSING' THEN
+            v_status := 'PROCESSING';
+            v_reason := '隐藏段待S18下发';
+            v_ok_auto := v_ok_auto+1;
+          WHEN 'MATCH' THEN
+            v_status := 'SUCCESS';
+            v_reason := 'S17已有本明细的排班备注,跳过重复下发';
+            v_skip := v_skip+1;
+          WHEN 'CONFLICT' THEN
+            v_status := 'FAILED';
+            v_flag := 'Y';
+            v_reason := 'S17同段付码归属冲突,禁止重复下发,转人工';
+          ELSE
+            v_status := 'RETRY';
+            v_reason := 'S17写前查询失败,不下发,转RETRY';
+        END CASE;
+      END IF;
+      IF v_status='RETRY' THEN v_retry:=v_retry+1; END IF;
+      IF v_flag='Y' THEN v_manual:=v_manual+1; END IF;
+      UPDATE LEAVE_DAILY_DETAIL
+         SET STATUS=v_status, EXCEPTION_FLAG=v_flag,
+             EXCEPTION_REASON=CASE WHEN v_flag='Y' THEN SUBSTRB(v_reason||' '||v_info,1,4000)
+                                   ELSE EXCEPTION_REASON END,
+             RETRY_COUNT=NVL(RETRY_COUNT,0)+CASE WHEN v_status='RETRY' THEN 1 ELSE 0 END,
+             CALC_BASIS=CASE WHEN p_prior IS NOT NULL THEN CALC_BASIS
+                             ELSE SUBSTRB(p_basis||' '||v_text||' '||v_reason,1,4000) END,
+             UPDATED_TIME=SYSDATE
+       WHERE DETAIL_ID=p_row.DETAIL_ID;
+      pr_log2(p_row.DETAIL_ID,v_status,p_batch_id,
+              NVL(p_row.RETRY_COUNT,0)+CASE WHEN v_status='RETRY' THEN 1 ELSE 0 END,
+              v_reason,v_text||'|'||v_info);
+      IF p_after LIKE 'HIDE:%' AND NOT v_leaders.EXISTS(k) THEN
+        v_leaders(k):=p_row.DETAIL_ID;
+      END IF;
+    END prepare_hide;
   BEGIN
     OPEN c_cut;
     FETCH c_cut BULK COLLECT INTO v_rows;
@@ -334,6 +398,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         r c_cut%ROWTYPE := v_rows(i);
         -- PL/SQL 集合方法（v_as.COUNT）和 SQLERRM 都不能直接出现在静态 SQL 里，
         -- 否则 ORA-00904（V_AS.COUNT / SQLERRM: invalid identifier）。先落到变量再用。
+        v_emp_exists BOOLEAN;
         v_nseg NUMBER;
         v_emsg VARCHAR2(400);
       BEGIN
@@ -344,7 +409,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         v_emsg := NULL;
 
         -- ---------- 需求4-①：人员主数据缺失 -> 标记 FAILED+转人工，避免遗留在途 PROCESSING 阻断 S21 收口 ----------
-        IF NOT f_emp_exists(r.EMPLOYEE_NO) THEN
+        v_emp_exists := f_emp_exists(r.EMPLOYEE_NO);
+        IF v_emp_exists IS NULL THEN
+          retry_query(r,'员工主数据查询失败');
+          CONTINUE;
+        ELSIF NOT v_emp_exists THEN
           v_skip := v_skip + 1;
           pr_set_shift_after(r.DETAIL_ID, 'MANUAL:员工主数据缺失');
           UPDATE LEAVE_DAILY_DETAIL
@@ -358,6 +427,20 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
                   'NOT_VERIFIABLE:员工不在vp_employeev42,标记失败转人工',
                   'emp=' || r.EMPLOYEE_NO);
           CONTINUE;
+        END IF;
+
+        -- 重试时 S18 可能已经改变原班，先按上次隐藏段和重挂历史回读。
+        IF r.SHIFT_AFTER LIKE 'HIDE:%' OR r.SHIFT_AFTER LIKE 'LINK:%' THEN
+          DECLARE
+            v_prior VARCHAR2(30);
+            v_info VARCHAR2(1000);
+          BEGIN
+            v_prior := f_check_hide(r.DETAIL_ID,v_info);
+            IF v_prior <> 'MISSING' THEN
+              prepare_hide(r,r.SHIFT_AFTER,NULL,v_prior,v_info);
+              CONTINUE;
+            END IF;
+          END;
         END IF;
 
         -- ---------- 需求4-②：核验当前有效班次 ----------
@@ -446,7 +529,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
           CONTINUE;
         END IF;
 
-        IF v_cur LIKE 'ERR:%' THEN
+        IF v_cur LIKE 'ERR:%' AND v_cur <> 'ERR:MULTIPLE_SHIFTS' THEN
+          retry_query(r,v_cur);
+          CONTINUE;
+        END IF;
+        IF v_cur = 'ERR:MULTIPLE_SHIFTS' THEN
           v_manual := v_manual + 1;
           pr_set_shift_after(r.DETAIL_ID, 'MANUAL:排班查询失败');
           UPDATE LEAVE_DAILY_DETAIL
@@ -495,7 +582,11 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
 
         -- ---------- 需求1：读班次真实起止 ----------
         pr_shift_span(r.EMPLOYEE_NO, r.LEAVE_DATE, TRIM(r.SHIFT_BEFORE), v_lo, v_hi, v_err);
-        IF v_err IS NOT NULL OR v_lo IS NULL OR v_hi IS NULL THEN
+        IF v_err IS NOT NULL THEN
+          retry_query(r,v_err);
+          CONTINUE;
+        END IF;
+        IF v_lo IS NULL OR v_hi IS NULL THEN
           v_manual := v_manual + 1;
           pr_set_shift_after(r.DETAIL_ID, 'MANUAL:班次时刻不可得');
           UPDATE LEAVE_DAILY_DETAIL
@@ -652,32 +743,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
                    ' 请假=' || TO_CHAR(v_as(1), 'HH24:MI') || '-' || TO_CHAR(v_ae(1), 'HH24:MI');
 
         IF G_HIDE_ENABLED THEN
-          -- 阶段B：写前防重（避免 RETRY 重领时 S18 重复下发同起点同时长隐藏付码）
-          DECLARE
-            v_pre_hide_info VARCHAR2(200);
-          BEGIN
-            v_ok_auto := v_ok_auto + 1;
-            pr_set_shift_after(r.DETAIL_ID, v_after);
-            IF f_verify_hide_paycode(r.EMPLOYEE_NO, r.LEAVE_DATE, v_after,
-                                     NULL,
-                                     v_pre_hide_info) THEN
-              UPDATE LEAVE_DAILY_DETAIL
-                 SET STATUS       = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
-                     CALC_BASIS   = SUBSTR(v_basis || ' 结论=隐藏段写前防重跳过=' || v_after, 1, 4000),
-                     UPDATED_TIME = SYSDATE
-               WHERE DETAIL_ID = r.DETAIL_ID;
-              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
-                      'S17写前防重:Kronos已存在同起点同时长休息时间付码,跳过S18下发',
-                      v_after || '|' || v_pre_hide_info);
-            ELSE
-              UPDATE LEAVE_DAILY_DETAIL
-                 SET CALC_BASIS   = SUBSTR(v_basis || ' 结论=隐藏段=' || v_after, 1, 4000),
-                     UPDATED_TIME = SYSDATE
-               WHERE DETAIL_ID = r.DETAIL_ID;
-              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_PROCESSING, p_batch_id, r.RETRY_COUNT,
-                      '隐藏段参数已算出,待KNI下发', v_after);
-            END IF;
-          END;
+          prepare_hide(r,v_after,v_basis);
         ELSE
           IF v_full THEN
             -- 阶段A：全日请假走现有删整班链路（行为与第一版一致）
@@ -723,7 +789,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     COMMIT;
     RETURN 'M6V2-PREP:auto=' || v_ok_auto || ' full=' || v_ok_full ||
            ' hold=' || v_hold || ' manual=' || v_manual || ' skip=' || v_skip ||
-           ' wait=' || v_wait;
+           ' wait=' || v_wait || ' link=' || v_link || ' retry=' || v_retry;
   EXCEPTION
     WHEN OTHERS THEN
       ROLLBACK;
@@ -743,7 +809,10 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
          AND d.TASK_TYPE = PKG_LEAVE_CONST.C_TASK_SHIFT_CUT
          AND d.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
          AND NVL(d.EXCEPTION_FLAG, 'N') = 'N'
-       ORDER BY d.EMPLOYEE_NO, d.LEAVE_DATE, d.ACTION_ORDER, d.DETAIL_ID;
+       ORDER BY d.EMPLOYEE_NO, TRUNC(d.LEAVE_DATE),
+                CASE WHEN s.SHIFT_AFTER LIKE 'HIDE:%' THEN 0
+                     WHEN s.SHIFT_AFTER LIKE 'LINK:%' THEN 2 ELSE 1 END,
+                d.ACTION_ORDER, d.DETAIL_ID;
     TYPE t_ck IS TABLE OF c_ck%ROWTYPE;
     v_rows t_ck;
 
@@ -767,7 +836,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
         r c_ck%ROWTYPE := v_rows(i);
         v_err_msg VARCHAR2(4000);
       BEGIN
-        IF r.SHIFT_AFTER IS NULL OR TRIM(r.SHIFT_AFTER) = '' THEN
+        IF TRIM(r.SHIFT_AFTER) IS NULL THEN
           v_null_af := v_null_af + 1;
           v_ng := v_ng + 1;
           UPDATE LEAVE_DAILY_DETAIL
@@ -797,35 +866,51 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
           CONTINUE;
         END IF;
 
-        -- HIDE 隐藏段必须在 f_cur_shift 之前核验：
-        -- S18 写入「休息时间」排班付码不删原班次，同日可能出现多段排班，不能被 f_cur_shift 的 MULTIPLE_SHIFTS 提前拦截。
-        IF TRIM(r.SHIFT_AFTER) LIKE 'HIDE:%' THEN
+        -- 游标先处理主任务，再读取其已落库的结论，避免二次回读产生不同结果。
+        IF TRIM(r.SHIFT_AFTER) LIKE 'HIDE:%' OR TRIM(r.SHIFT_AFTER) LIKE 'LINK:%' THEN
           DECLARE
-            v_hide_info VARCHAR2(200);
+            v_info VARCHAR2(1000);
+            v_result VARCHAR2(30);
+            v_id NUMBER;
+            v_status LEAVE_DAILY_DETAIL.STATUS%TYPE;
+            v_flag CHAR(1) := 'N';
+            v_reason VARCHAR2(400);
           BEGIN
             v_hide := v_hide + 1;
-            IF f_verify_hide_paycode(r.EMPLOYEE_NO, r.LEAVE_DATE, r.SHIFT_AFTER,
-                                     p_batch_id || '/' || r.DETAIL_ID,
-                                     v_hide_info) THEN
-              UPDATE LEAVE_DAILY_DETAIL
-                 SET STATUS = PKG_LEAVE_CONST.C_STATUS_SUCCESS,
-                     UPDATED_TIME = SYSDATE
-               WHERE DETAIL_ID = r.DETAIL_ID;
-              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_SUCCESS, p_batch_id, r.RETRY_COUNT,
-                      '隐藏段已按本次排班备注标记、起点和时长核验',
-                      r.SHIFT_AFTER || '|' || v_hide_info);
-              v_ok := v_ok + 1;
+            IF TRIM(r.SHIFT_AFTER) LIKE 'LINK:%' THEN
+              read_leader(r.DETAIL_ID,TRIM(r.SHIFT_AFTER),v_id,v_status,v_flag);
+              v_info := 'LEADER='||v_id||',status='||v_status;
+              IF v_flag='Y' OR v_status='FAILED' THEN
+                v_status := 'FAILED';
+              ELSIF v_status <> 'SUCCESS' OR v_status IS NULL THEN
+                v_status := 'RETRY';
+              END IF;
             ELSE
-              UPDATE LEAVE_DAILY_DETAIL
-                 SET STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY,
-                     RETRY_COUNT = NVL(RETRY_COUNT, 0) + 1,
-                     UPDATED_TIME = SYSDATE
-               WHERE DETAIL_ID = r.DETAIL_ID;
-              pr_log2(r.DETAIL_ID, PKG_LEAVE_CONST.C_STATUS_RETRY, p_batch_id, r.RETRY_COUNT,
-                      '隐藏段写后未能唯一确认本次休息时间付码,转RETRY',
-                      r.SHIFT_AFTER || '|' || v_hide_info);
-              v_ng := v_ng + 1;
+              v_result := f_check_hide(r.DETAIL_ID,v_info);
+              v_status := CASE v_result WHEN 'MATCH' THEN 'SUCCESS'
+                                       WHEN 'CONFLICT' THEN 'FAILED' ELSE 'RETRY' END;
             END IF;
+            IF v_status='SUCCESS' THEN
+              v_ok := v_ok+1;
+              v_reason := '隐藏段主明细排班备注、起点和时长核验通过';
+            ELSIF v_status='FAILED' THEN
+              v_ng := v_ng+1;
+              v_flag := 'Y';
+              v_reason := '隐藏段归属冲突或主明细失败,转人工';
+            ELSE
+              v_ng := v_ng+1;
+              v_reason := '隐藏段尚未核实,转RETRY';
+            END IF;
+            UPDATE LEAVE_DAILY_DETAIL
+               SET STATUS=v_status, EXCEPTION_FLAG=v_flag,
+                   EXCEPTION_REASON=CASE WHEN v_flag='Y' THEN v_reason||' '||v_info
+                                         ELSE EXCEPTION_REASON END,
+                   RETRY_COUNT=NVL(RETRY_COUNT,0)+CASE WHEN v_status='RETRY' THEN 1 ELSE 0 END,
+                   UPDATED_TIME=SYSDATE
+             WHERE DETAIL_ID=r.DETAIL_ID;
+            pr_log2(r.DETAIL_ID,v_status,p_batch_id,
+                    NVL(r.RETRY_COUNT,0)+CASE WHEN v_status='RETRY' THEN 1 ELSE 0 END,
+                    v_reason,r.SHIFT_AFTER||'|'||v_info);
           END;
           CONTINUE;
         END IF;
@@ -1063,6 +1148,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     v_skip      NUMBER := 0;
     v_cur       VARCHAR2(200);
     v_isrunning NUMBER := 0;
+    v_emp_exists BOOLEAN;
   BEGIN
     -- 防御：目标批必须是当前 RUNNING 批，避免挂到不存在/DONE 批造成二次悬空
     SELECT COUNT(*) INTO v_isrunning
@@ -1084,7 +1170,8 @@ CREATE OR REPLACE PACKAGE BODY pkg_shift_cut_v2 IS
     ) LOOP
       BEGIN
         -- 人员主数据缺失 → 环境差异，继续等（不转人工、不重挂）
-        IF NOT f_emp_exists(r.EMPLOYEE_NO) THEN
+        v_emp_exists := f_emp_exists(r.EMPLOYEE_NO);
+        IF v_emp_exists IS NULL OR NOT v_emp_exists THEN
           v_skip := v_skip + 1;
           CONTINUE;
         END IF;

@@ -229,54 +229,22 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
           INTO v_shift_before, v_shift_after
           FROM LEAVE_TASK_SHIFT_EXT
          WHERE DETAIL_ID = v_d.DETAIL_ID;
-        -- 隐藏段模式(HIDE:%)通过 S18 写入「休息时间」排班付码：
-        -- 回读 VP_PAYCODEEDITSCHD / VP_TOTALS 核对真实写入结果，不再盲目返回 NOT_VERIFIABLE
-        IF v_d.TASK_TYPE = 'SHIFT_CUT' AND TRIM(NVL(v_shift_after, '')) LIKE 'HIDE:%' THEN
+        -- HIDE 和合并明细均要求唯一有效的排班备注，禁止回退到班次消失判据。
+        IF v_d.TASK_TYPE='SHIFT_CUT' AND
+           (TRIM(v_shift_after) LIKE 'HIDE:%' OR TRIM(v_shift_after) LIKE 'LINK:%') THEN
           DECLARE
-            v_h_trim VARCHAR2(200) := TRIM(v_shift_after);
-            v_h_hm   VARCHAR2(5);
-            v_h_txt  VARCHAR2(40) := REGEXP_SUBSTR(v_h_trim, '[^:]+$', 1, 1);
-            v_h_exp  NUMBER := 0;
-            v_h_cnt  NUMBER := 0;
+            v_info VARCHAR2(1000);
+            v_result VARCHAR2(30);
           BEGIN
-            IF REGEXP_LIKE(v_h_trim, '^HIDE:[0-9]{2}:[0-9]{2}:') THEN
-              v_h_hm := SUBSTR(v_h_trim, 6, 5);
-            END IF;
-            BEGIN
-              v_h_exp := ROUND(TO_NUMBER(v_h_txt, '9990.99', 'NLS_NUMERIC_CHARACTERS=''.,''') * 3600);
-            EXCEPTION
-              WHEN OTHERS THEN v_h_exp := 0;
-            END;
-            SELECT COUNT(*)
-              INTO v_h_cnt
-              FROM vp_paycodeeditschd s
-             WHERE s.PERSONNUM = v_d.EMPLOYEE_NO
-               AND s.SHIFTSTARTDATE >= TRUNC(v_d.LEAVE_DATE)
-               AND s.SHIFTSTARTDATE <  TRUNC(v_d.LEAVE_DATE) + 1
-               AND s.PAYCODENAME = '休息时间'
-               AND (v_h_hm IS NULL OR TO_CHAR(s.SHIFTSTARTDATE, 'HH24:MI') = v_h_hm)
-               AND (v_h_exp <= 0 OR ABS(s.PCETIMEINSECONDS - v_h_exp) <= 60);
-            IF v_h_cnt = 0 THEN
-              SELECT COUNT(*)
-                INTO v_h_cnt
-                FROM (SELECT t.WFCTOTALID, MAX(t.TIMEINSECONDS) AS GRP_SEC
-                        FROM vp_totals t
-                       WHERE t.PERSONNUM = v_d.EMPLOYEE_NO
-                         AND t.WFCTOTALID IS NOT NULL
-                         AND t.APPLYDATE >= TRUNC(v_d.LEAVE_DATE)
-                         AND t.APPLYDATE <  TRUNC(v_d.LEAVE_DATE) + 1
-                         AND t.PAYCODENAME = '休息时间'
-                         AND (v_h_hm IS NULL OR TO_CHAR(t.STARTDTM, 'HH24:MI') = v_h_hm)
-                       GROUP BY t.WFCTOTALID) g
-               WHERE (v_h_exp <= 0 OR ABS(g.GRP_SEC - v_h_exp) <= 60);
-            END IF;
-            p_actual_state := 'NORMAL';
-            p_actual_done  := (v_h_cnt > 0);
+            v_result := pkg_shift_cut_v2.f_check_hide(p_detail_id,v_info);
+            p_actual_done := (v_result='MATCH');
+            p_actual_state := CASE v_result
+                                WHEN 'MATCH' THEN 'NORMAL'
+                                WHEN 'MISSING' THEN 'NORMAL'
+                                WHEN 'CONFLICT' THEN 'CONFLICT'
+                                ELSE 'NOT_VERIFIABLE'
+                              END;
             RETURN;
-          EXCEPTION
-            WHEN OTHERS THEN
-              p_actual_state := 'NOT_VERIFIABLE';
-              RETURN;
           END;
         END IF;
         IF v_shift_before IS NULL THEN
@@ -321,7 +289,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
   END api_query_kronos;
 
   -- --------------------------------------------------------------------------
-  -- sp_compensate ：与 44.1 逐字一致，未改动
+  -- sp_compensate：跳过人工明细，更新前复核状态和批次。
   -- --------------------------------------------------------------------------
   PROCEDURE sp_compensate(p_batch_id IN VARCHAR2) IS
     v_done    BOOLEAN;
@@ -335,6 +303,7 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
       SELECT d.*
         FROM LEAVE_DAILY_DETAIL d
        WHERE d.BATCH_ID = p_batch_id
+         AND NVL(d.EXCEPTION_FLAG,'N')='N' -- 已转人工的明细不参与自动修正
          AND ( d.STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED
             OR (d.STATUS = PKG_LEAVE_CONST.C_STATUS_PROCESSING
                 AND d.UPDATED_TIME < SYSDATE - 10 / 1440)
@@ -349,6 +318,21 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
       BEGIN
         api_query_kronos(r.DETAIL_ID, v_done, v_state);
 
+        IF v_state = 'NOT_VERIFIABLE' AND r.TASK_TYPE='SHIFT_CUT'
+           AND r.STATUS='PROCESSING' THEN
+          -- 超时未确认，转重试并由下轮 S17 先回读，避免 S21 等待未收口明细。
+          UPDATE LEAVE_DAILY_DETAIL
+             SET STATUS='RETRY', RETRY_COUNT=NVL(RETRY_COUNT,0)+1, UPDATED_TIME=SYSDATE
+           WHERE DETAIL_ID=r.DETAIL_ID AND BATCH_ID=p_batch_id
+             AND STATUS='PROCESSING' AND NVL(EXCEPTION_FLAG,'N')='N'
+             AND UPDATED_TIME < SYSDATE-10/1440;
+          IF SQL%ROWCOUNT=1 THEN
+            pr_log(r.DETAIL_ID,C_STEP_M7,'RETRY',p_batch_id,NVL(r.RETRY_COUNT,0)+1,
+                   '切割任务超时且无法核验,下轮先回读再处理',r.KRONOS_RECORD_ID,v_state);
+            v_retry := v_retry+1;
+          END IF;
+          CONTINUE;
+        END IF;
         IF v_state = 'NOT_VERIFIABLE' THEN
           pr_log(r.DETAIL_ID, C_STEP_M7, 'SKIP', p_batch_id, r.RETRY_COUNT,
                  '补偿:Kronos本地视图不可核对(跨环境/主数据缺失/异常),保守跳过不改状态',
@@ -365,7 +349,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
                                       THEN NVL(RETRY_COUNT, 0)
                                       ELSE NVL(RETRY_COUNT, 0) + 1 END,
                    UPDATED_TIME = SYSDATE
-             WHERE DETAIL_ID = r.DETAIL_ID;
+             WHERE DETAIL_ID = r.DETAIL_ID AND BATCH_ID=p_batch_id
+               AND STATUS=r.STATUS AND NVL(EXCEPTION_FLAG,'N')='N';
+            IF SQL%ROWCOUNT=0 THEN CONTINUE; END IF;
             pr_log(r.DETAIL_ID, C_STEP_M7, PKG_LEAVE_CONST.C_STATUS_RETRY,
                    p_batch_id,
                    CASE WHEN r.STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY
@@ -386,7 +372,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
                                     '补偿核对:Kronos 实际数据与本地状态冲突,转人工(需求8)', 1, 4000),
                  STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
                  UPDATED_TIME = SYSDATE
-           WHERE DETAIL_ID = r.DETAIL_ID;
+           WHERE DETAIL_ID = r.DETAIL_ID AND BATCH_ID=p_batch_id
+             AND STATUS=r.STATUS AND NVL(EXCEPTION_FLAG,'N')='N';
+          IF SQL%ROWCOUNT=0 THEN CONTINUE; END IF;
           pr_log(r.DETAIL_ID, C_STEP_M7, PKG_LEAVE_CONST.C_STATUS_FAILED,
                  p_batch_id, r.RETRY_COUNT, '补偿核对:实际与本地冲突,转人工',
                  r.KRONOS_RECORD_ID, v_state);
@@ -397,7 +385,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
                  EXCEPTION_REASON = SUBSTR(NVL(EXCEPTION_REASON || ';', '') ||
                                     '补偿修正:Kronos 实际已符合预期,本地状态修正为成功,避免重复写入(需求8)', 1, 4000),
                  UPDATED_TIME = SYSDATE
-           WHERE DETAIL_ID = r.DETAIL_ID;
+           WHERE DETAIL_ID = r.DETAIL_ID AND BATCH_ID=p_batch_id
+             AND STATUS=r.STATUS AND NVL(EXCEPTION_FLAG,'N')='N';
+          IF SQL%ROWCOUNT=0 THEN CONTINUE; END IF;
           pr_log(r.DETAIL_ID, C_STEP_M7, PKG_LEAVE_CONST.C_STATUS_SUCCESS,
                  p_batch_id, r.RETRY_COUNT,
                  '补偿修正:实际已符合预期,本地修正为成功', r.KRONOS_RECORD_ID, v_state);
@@ -412,7 +402,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
                                       THEN NVL(RETRY_COUNT, 0)
                                       ELSE NVL(RETRY_COUNT, 0) + 1 END,
                    UPDATED_TIME = SYSDATE
-             WHERE DETAIL_ID = r.DETAIL_ID;
+             WHERE DETAIL_ID = r.DETAIL_ID AND BATCH_ID=p_batch_id
+               AND STATUS=r.STATUS AND NVL(EXCEPTION_FLAG,'N')='N';
+            IF SQL%ROWCOUNT=0 THEN CONTINUE; END IF;
             pr_log(r.DETAIL_ID, C_STEP_M7, PKG_LEAVE_CONST.C_STATUS_RETRY,
                    p_batch_id,
                    CASE WHEN r.STATUS = PKG_LEAVE_CONST.C_STATUS_RETRY
@@ -427,7 +419,9 @@ CREATE OR REPLACE PACKAGE BODY pkg_leave_compensate IS
                                       '补偿核对:本地成功但 Kronos 实际无记录,转人工(需求8)', 1, 4000),
                    STATUS = PKG_LEAVE_CONST.C_STATUS_FAILED,
                    UPDATED_TIME = SYSDATE
-             WHERE DETAIL_ID = r.DETAIL_ID;
+             WHERE DETAIL_ID = r.DETAIL_ID AND BATCH_ID=p_batch_id
+               AND STATUS=r.STATUS AND NVL(EXCEPTION_FLAG,'N')='N';
+            IF SQL%ROWCOUNT=0 THEN CONTINUE; END IF;
             pr_log(r.DETAIL_ID, C_STEP_M7, PKG_LEAVE_CONST.C_STATUS_FAILED,
                    p_batch_id, r.RETRY_COUNT, '补偿核对:本地成功但 Kronos 无记录,转人工',
                    r.KRONOS_RECORD_ID, v_state);
